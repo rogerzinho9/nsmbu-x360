@@ -30,6 +30,8 @@ struct RenderSurface {
 	// nothing reads isn't made.
 	uint32_t copies, copies_read;
 	uint64_t copies_frame;
+	// The last frame that asked for it.
+	uint32_t used;
 	// What the picture was made from, where one draw made it all (latte_draw.cpp); 0 for not known.
 	uint64_t recipe;
 	// The shaders and textures among them. A frame may make such a picture more than once: the last frame that did, which
@@ -50,6 +52,8 @@ RenderSurface *targets_find(uint32_t address);
 uint32_t targets_made();
 // The memory of their textures.
 uint32_t targets_bytes();
+// Frees those no frame has asked for in a while. Between frames.
+void targets_trim();
 
 // Has the draws after go to these buffers. False if they can't, which is logged once. `whole` for a draw that writes
 // every pixel of the colours, whose old pictures then aren't brought back.

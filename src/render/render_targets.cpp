@@ -313,6 +313,23 @@ bool targets_open(D3D9Device *device)
 
 uint32_t targets_made() { return g_made; }
 
+void targets_trim()
+{
+	constexpr uint32_t FRAMES_UNUSED = 600, FRAMES_PER_SWEEP = 64;
+	if (g_frame % FRAMES_PER_SWEEP)
+		return;
+	for (auto &[address, place] : g_surfaces)
+		std::erase_if(place, [](const std::unique_ptr<RenderSurface> &surface) {
+			if (surface->used + FRAMES_UNUSED > g_frame || targets_slot(surface.get()) >= 0)
+				return false;
+			forget_resident(surface.get());
+			xsdk_texture_free(&surface->texture);
+			// Nobody may go on with what was found before.
+			g_made++;
+			return true;
+		});
+}
+
 uint32_t targets_bytes()
 {
 	uint32_t bytes = 0;
@@ -329,6 +346,8 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 	const auto found = std::find_if(place.begin(), place.end(), [&](const auto &made) {
 		return made->width == width && made->height == height && made->format == format && made->depth == depth;
 	});
+	if (found != place.end())
+		(*found)->used = g_frame;
 	if (found == place.begin() && found != place.end())
 		return found->get();
 	if (!place.empty()) {
@@ -347,6 +366,7 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 	auto surface = std::make_unique<RenderSurface>();
 	*surface = {};
 	surface->address = address;
+	surface->used = g_frame;
 	surface->width = width;
 	surface->height = height;
 	surface->format = format;
@@ -392,7 +412,10 @@ RenderSurface *targets_depth(const uint32_t *registers)
 RenderSurface *targets_find(uint32_t address)
 {
 	const auto found = g_surfaces.find(address & ADDRESS_MASK);
-	return found == g_surfaces.end() || found->second.empty() ? nullptr : found->second.front().get();
+	if (found == g_surfaces.end() || found->second.empty())
+		return nullptr;
+	found->second.front()->used = g_frame;
+	return found->second.front().get();
 }
 
 int targets_slot(const RenderSurface *surface)

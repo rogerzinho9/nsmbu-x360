@@ -24,10 +24,10 @@ typedef struct {
 static const Region regions[] = {
 	{ "code", X360_GUEST_TEXT_BASE, X360_GUEST_TEXT_BYTES, MEM_RESERVE },
 	{ "MEM2", X360_MEM2_BASE, X360_MEM2_BYTES, MEM_RESERVE },
-	{ "runtime", X360_RUNTIME_BASE, X360_RUNTIME_BYTES, MEM_RESERVE | MEM_COMMIT },
+	{ "runtime", X360_RUNTIME_BASE, X360_RUNTIME_BYTES, MEM_RESERVE },
 	{ "data imports", X360_DATA_IMPORTS_BASE, X360_DATA_IMPORTS_BYTES, MEM_RESERVE | MEM_COMMIT },
 	{ "MEM1", X360_MEM1_BASE, X360_MEM1_BYTES, MEM_RESERVE },
-	{ "foreground bucket", X360_FG_BUCKET_BASE, X360_FG_BUCKET_BYTES, MEM_RESERVE | MEM_COMMIT },
+	{ "foreground bucket", X360_FG_BUCKET_BASE, X360_FG_BUCKET_BYTES, MEM_RESERVE },
 };
 
 static bool ready;
@@ -49,7 +49,8 @@ static const void *volatile sparse_thread;
 // The regions only reserved, other than MEM2: a part gets its memory when first touched, as the game uses little of them.
 // The emulator lets a touch without memory pass; the console faults.
 enum { PART_BYTES = 64 * 1024 };
-static bool mem1_parts[X360_MEM1_BYTES / PART_BYTES], code_parts[X360_GUEST_TEXT_BYTES / PART_BYTES + 1];
+static bool mem1_parts[X360_MEM1_BYTES / PART_BYTES], code_parts[X360_GUEST_TEXT_BYTES / PART_BYTES + 1],
+	runtime_parts[X360_RUNTIME_BYTES / PART_BYTES], bucket_parts[X360_FG_BUCKET_BYTES / PART_BYTES];
 static uint32_t parts_with_memory;
 
 static uint32_t page_of(uint32_t address)
@@ -185,6 +186,11 @@ void guest_heap_commit(uint32_t address, uint32_t bytes)
 {
 	if (!bytes)
 		return;
+	if (address < X360_MEM2_BASE) {
+		for (uint32_t at = address & ~(PART_BYTES - 1u); at < address + bytes; at += PART_BYTES)
+			guest_memory_touch(at);
+		return;
+	}
 	const uint32_t first = page_of(address), end = page_of(address + bytes - 1) + 1;
 	// Pages in use only change when their user frees them.
 	if (end - first <= 2 && end <= PAGE_COUNT && pages[first] == (PAGE_HAS_MEMORY | PAGE_USED) &&
@@ -342,6 +348,10 @@ bool guest_memory_touch(uint32_t address)
 		return touch_part(mem1_parts, X360_MEM1_BASE, X360_MEM1_BYTES, address);
 	if (address >= X360_GUEST_TEXT_BASE && address < X360_GUEST_TEXT_BASE + X360_GUEST_TEXT_BYTES)
 		return touch_part(code_parts, X360_GUEST_TEXT_BASE, X360_GUEST_TEXT_BYTES, address);
+	if (address >= X360_RUNTIME_BASE && address < X360_RUNTIME_BASE + X360_RUNTIME_BYTES)
+		return touch_part(runtime_parts, X360_RUNTIME_BASE, X360_RUNTIME_BYTES, address);
+	if (address >= X360_FG_BUCKET_BASE && address < X360_FG_BUCKET_BASE + X360_FG_BUCKET_BYTES)
+		return touch_part(bucket_parts, X360_FG_BUCKET_BASE, X360_FG_BUCKET_BYTES, address);
 	if (address < X360_MEM2_BASE || address >= X360_MEM2_BASE + X360_MEM2_BYTES)
 		return false;
 	guest_heap_commit(address, 1);
@@ -353,7 +363,7 @@ void guest_memory_log_use(void)
 	guest_memory_log_free("now");
 	xsdk_log_write("memory: MEM2 has %u KB in use, %u KB at most, %u KB with memory, %u KB taken", (unsigned)pages_used * 4,
 		(unsigned)most_pages_used * 4, (unsigned)pages_with_memory * 4, (unsigned)pages_taken * 4);
-	xsdk_log_write("memory: MEM1 and code have %u KB with memory", (unsigned)(parts_with_memory * (PART_BYTES >> 10)));
+	xsdk_log_write("memory: MEM1, code, runtime and foreground bucket have %u KB with memory", (unsigned)(parts_with_memory * (PART_BYTES >> 10)));
 }
 
 static bool allocate(const Region *region)

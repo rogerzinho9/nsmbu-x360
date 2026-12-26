@@ -54,6 +54,8 @@ EDITS = {
                           (r"        sec\.size = be32\(sh \+ 20\);\n",
                            "        sec.size = be32(sh + 20);\n"
                            "        if (sec.type != 0x80000004 && (sec.addr < mem::kMem2Start || sec.addr >= mem::kMem2End)) continue;\n"),
+                          (r"    memset\(ptr\(start\), 0, size\);\n",
+                           "    guest_heap_commit(start, size);\n    memset(ptr(start), 0, size);\n"),
                           (r"constexpr uint32_t kTextSize = 0x01000000;", "constexpr uint32_t kTextSize = X360_GUEST_TEXT_BYTES;"),
                           (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n')],
     "src/core/threads.cpp": [(r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "x360_math.h"\n'),
@@ -179,7 +181,14 @@ EDITS["src/mods/guest_mem.cpp"] = [(r"constexpr uint32_t %s = [^;]+;" % name, "c
 EDITS["src/gx2/draw_runs.h"] = [(r"constexpr uint32 kIndexScratchBytes = [^;]+;", "constexpr uint32 kIndexScratchBytes = 1 << 20;")]
 # Saves are in a package, which keeps what is written once it is flushed.
 EDITS["src/hle/fs.cpp"] = [
-    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "save_x360.h"\n'),
+    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n#include "save_x360.h"\n'),
+    # The kernel fails a read into pages without memory. In MEM2 they have it by now; elsewhere it comes as it is touched.
+    (r"    if \(host::file_seek\(f, pos, SEEK_SET\) != 0\) return 0;\n    size_t n;\n",
+     "    if (host::file_seek(f, pos, SEEK_SET) != 0) return 0;\n"
+     "    if (dst < mem::kMem2Start) guest_heap_commit(dst, size * count);\n    size_t n;\n"),
+    (r"    FILE\* f = file\(arg\(c, 5\)\);\n    if \(!f \|\| size == 0\) \{ ret\(c, 0\); return; \}\n    size_t n;\n    \{\n        BlockingScope b;\n\n",
+     "    FILE* f = file(arg(c, 5));\n    if (!f || size == 0) { ret(c, 0); return; }\n"
+     "    if (dst < mem::kMem2Start) guest_heap_commit(dst, size * count);\n    size_t n;\n    {\n        BlockingScope b;\n\n"),
     (r"HLE\(nn_save, SAVEFlushQuota\) \{ ret\(c, 0\); \}", "HLE(nn_save, SAVEFlushQuota) { save_flush(); ret(c, 0); }")]
 EDITS["src/gx2/gx2_core.cpp"] += [
     (r"static void apply_regs\(uint32 first, const uint32\* v, uint32 n\) \{.*?\n\}\n",

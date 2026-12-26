@@ -20,7 +20,7 @@ bool guest_memory_ready(void);
 // get memory.
 void guest_heap_block(const void *thread, uint32_t address, uint32_t header, uint32_t bytes);
 void guest_heap_sparse(const void *thread, bool sparse);
-// Gives memory to these bytes alone.
+// Gives memory to these bytes alone, in whichever region they are.
 void guest_heap_commit(uint32_t address, uint32_t bytes);
 // These bytes become 0, without giving memory to the pages that have none: they are 0 once they get it.
 void guest_heap_zero(uint32_t address, uint32_t bytes);
@@ -33,7 +33,7 @@ void guest_memory_take(uint32_t address, uint32_t bytes);
 bool guest_memory_taken(uint32_t address, uint32_t bytes);
 // While this number stays, what was still taken is.
 uint32_t guest_memory_returned(void);
-// For a fault at an address: true if it is MEM2, MEM1 or the guest's code without memory, which now has
+// For a fault at an address: true if it is a region only reserved, without memory there, which now has
 // some, all 0, or if it had some already.
 bool guest_memory_touch(uint32_t address);
 // Whether all of MEM2's part of a range has memory, so that it can be read.

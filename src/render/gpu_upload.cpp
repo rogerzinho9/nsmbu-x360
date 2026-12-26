@@ -20,7 +20,7 @@ struct Block {
 };
 
 Block g_blocks[GPU_UPLOAD_FRAMES];
-uint32_t g_used, g_kicks;
+uint32_t g_used, g_kicks, g_most;
 uint64_t g_frame;
 
 void wait(uint32_t fence)
@@ -62,6 +62,7 @@ GpuUpload gpu_upload_take(uint32_t bytes)
 	}
 	const GpuUpload taken = { block.words + g_used / 4, block.address + g_used };
 	g_used += size;
+	g_most = g_used > g_most ? g_used : g_most;
 	return taken;
 }
 
@@ -75,5 +76,7 @@ void gpu_upload_end_frame()
 		wait(next.fence);
 	g_used = 0;
 }
+
+uint32_t gpu_upload_most() { return g_most; }
 
 uint64_t gpu_upload_frame() { return g_frame; }

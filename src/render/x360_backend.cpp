@@ -1,5 +1,6 @@
 // The runtime's renderer on this project's D3D9 device: what nsmbu-recomp's Metal and Vulkan backends are on a PC.
 // One screen is shown, the TV's.
+#include <malloc.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include "shader_cache.h"
 #include "fault_log.h"
 #include "guest_memory.h"
+#include "gpu_upload.h"
 #include "shader_pack.h"
 #include "streamed_data.h"
 #include "texture_cache.h"
@@ -167,7 +169,10 @@ void report()
 	texture_cache_log_use();
 	streamed_log_use();
 	guest_memory_log_use();
-	LOG("[x360] buffers drawn to: %u KB; faults put right: %u", targets_bytes() >> 10, fault_log_repaired());
+	const struct mallinfo heap = mallinfo();
+	LOG("[x360] buffers drawn to: %u KB; upload: %u KB at most; host heap: %u KB, %u KB of it free; faults put right: %u",
+		targets_bytes() >> 10, gpu_upload_most() >> 10, (unsigned)heap.arena >> 10, (unsigned)heap.fordblks >> 10,
+		fault_log_repaired());
 }
 
 void swap()
@@ -181,6 +186,7 @@ void swap()
 	const bool memory_short = guest_memory_short();
 	texture_cache_trim(memory_short);
 	vertex_stream_trim(memory_short);
+	targets_trim();
 	guest_memory_trimmed();
 	render::note_host_present();
 	if (frame == 1 || frame % kFramesPerReport == 0)

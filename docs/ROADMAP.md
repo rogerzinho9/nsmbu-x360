@@ -68,7 +68,8 @@ carregados vem antes de qualquer outro estágio.
 - [ ] Caber na memória do console. Ele caiu ao carregar o mapa, com 0 MB livres, e cada quadro sem memória levava 80 a 200 ms.
       Causas: ao criar as camadas de blocos o jogo zera todas, o que dava memória a 44,5 MB nunca usados
       (`guest_heap_zero` agora pula); texturas e vértices da tela anterior só eram soltos quando algo era desenhado; e uma
-      textura sem memória nunca era refeita. O livre que o emulador mostra não conta a MEM2, então só o console confirma
+      textura sem memória nunca era refeita. O livre que o emulador mostra não conta a MEM2, então só o console confirma.
+      O runtime e o foreground bucket (16 MB) usam 1,5 MB, e telas sem uso são soltas: o mapa deve deixar uns 15 MB livres
 - [ ] `lfs`/`stfs` em endereço desalinhado também só para no console. `src/fault_log.c` conserta na hora e registra
       `put right`; se aparecer no log, corrigir na origem
 - [ ] Medir no console e atacar o maior custo primeiro
