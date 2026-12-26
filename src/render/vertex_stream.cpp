@@ -1,0 +1,770 @@
+#include "vertex_stream.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+#include "core/runtime.h"
+#include "gpu_upload.h"
+#include "streamed_data.h"
+#include "xsdk/gpu.h"
+
+namespace {
+
+enum : uint32_t {
+	SQ_PGM_START_FS = 0xA225,
+	ATTRIBUTE_BUFFERS = 0xE8C0,
+	WORDS_PER_RESOURCE = 7,
+	// What the runtime's GX2InitFetchShaderEx starts a fetch shader with, then its count and 16 bytes an attribute.
+	FETCH_MAGIC = 0x57574653,
+	FETCH_HEADER_BYTES = 16,
+	FETCH_ATTRIBUTE_BYTES = 16,
+	ATTRIBUTES_MOST = 64,
+	GUEST_BUFFERS = 16,
+	ATTRIB_INTEGER = 0x100,
+	ATTRIB_SIGNED = 0x200,
+	ATTRIB_SCALED = 0x800,
+	VGT_INSTANCE_STEP_RATE_0 = 0xA2A8,
+	// The GPU's own fetch shaders, which the game's models come with: control instructions of 8 bytes, each naming a run
+	// of fetches of 16, all little-endian.
+	CONTROL_BYTES = 8,
+	FETCH_BYTES = 16,
+	CONTROL_FETCHES = 3,
+	CONTROL_RETURN = 20,
+	CONTROL_MOST = 8,
+	FETCH_SEMANTIC = 1,
+	FETCH_FIRST_BUFFER = 0xA0,
+	ENDIAN_DEFAULT = 3,
+	ENDIAN_NONE = 0,
+	FLOAT4_BYTES = 16,
+	SHORT4_BYTES = 8,
+	STRIDE_MOST = 255 * 4,
+};
+
+// GX2's attribute formats, by number: the bits of each component from the first, whether they are floats, and the
+// xsdk formats that fetch them, for floats or for unsigned and signed, normalised and whole numbers.
+struct Format {
+	uint8_t bits[4];
+	bool floats;
+	int8_t direct;
+};
+
+// Xenos counts a word's components from its low bits; the first of two is in the high ones.
+constexpr uint8_t SHORTS_ORDER[4] = { XSDK_COMPONENT_Y, XSDK_COMPONENT_X, XSDK_COMPONENT_W, XSDK_COMPONENT_Z };
+
+constexpr int8_t NONE = -1, BYTES = -2, SHORT2 = -3, SHORT4 = -4;
+constexpr Format FORMATS[20] = {
+	{ { 8 }, false, NONE },
+	{ { 4, 4 }, false, NONE },
+	{ { 16 }, false, NONE },
+	{ { 16 }, true, NONE },
+	{ { 8, 8 }, false, NONE },
+	{ { 32 }, false, NONE },
+	{ { 32 }, true, XSDK_VERTEX_FLOAT1 },
+	{ { 16, 16 }, false, SHORT2 },
+	{ { 16, 16 }, true, XSDK_VERTEX_HALF2 },
+	{ { 10, 11, 11 }, true, NONE },
+	{ { 8, 8, 8, 8 }, false, BYTES },
+	{ { 10, 10, 10, 2 }, false, NONE },
+	{ { 32, 32 }, false, NONE },
+	{ { 32, 32 }, true, XSDK_VERTEX_FLOAT2 },
+	{ { 16, 16, 16, 16 }, false, SHORT4 },
+	{ { 16, 16, 16, 16 }, true, XSDK_VERTEX_HALF4 },
+	{ { 32, 32, 32 }, false, NONE },
+	{ { 32, 32, 32 }, true, XSDK_VERTEX_FLOAT3 },
+	{ { 32, 32, 32, 32 }, false, NONE },
+	{ { 32, 32, 32, 32 }, true, XSDK_VERTEX_FLOAT4 },
+};
+
+// GX2's number for a GPU format, or -1.
+int attribute_format(uint32_t hardware)
+{
+	static const uint8_t numbers[20] = { 0x01, 0x02, 0x05, 0x06, 0x07, 0x0D, 0x0E, 0x0F, 0x10, 0x16, 0x1A, 0x19, 0x1D, 0x1E,
+		0x1F, 0x20, 0x2F, 0x30, 0x22, 0x23 };
+	const auto found = std::find(std::begin(numbers), std::end(numbers), hardware);
+	return found == std::end(numbers) ? -1 : (int)(found - std::begin(numbers));
+}
+
+// The attributes of a fetch shader in the GPU's own code; false if it isn't one.
+bool parse_microcode(
+	const uint32_t *registers, uint32_t address, uint32_t bytes, std::vector<VertexAttribute> &attributes)
+{
+	const auto word = [&](uint32_t at) { return __builtin_bswap32(ld32(address + at)); };
+	for (uint32_t control = 0; control < CONTROL_MOST && (control + 1) * CONTROL_BYTES <= bytes; control++) {
+		const uint32_t start = word(control * CONTROL_BYTES) * 8, what = word(control * CONTROL_BYTES + 4);
+		const uint32_t instruction = what >> 23 & 0x7F;
+		if (instruction == CONTROL_RETURN)
+			return true;
+		if (instruction != CONTROL_FETCHES)
+			return false;
+		const uint32_t count = ((what >> 10 & 7) | (what >> 16 & 8)) + 1;
+		if (start + count * FETCH_BYTES > bytes)
+			return false;
+		for (uint32_t i = 0; i < count; i++) {
+			const uint32_t at = start + i * FETCH_BYTES;
+			const uint32_t source = word(at), result = word(at + 4), place = word(at + 8);
+			const int format = attribute_format(result >> 22 & 0x3F);
+			const uint32_t buffer = (source >> 8 & 0xFF) - FETCH_FIRST_BUFFER;
+			if ((source & 0x1F) != FETCH_SEMANTIC || format < 0)
+				return false;
+			VertexAttribute attribute = {};
+			attribute.semantic = result & 0xFF;
+			attribute.buffer = (uint8_t)buffer;
+			attribute.per_instance = (source >> 5 & 3) == 1;
+			attribute.endian = place >> 16 & 3;
+			const uint32_t numbers = result >> 28 & 3;
+			attribute.format = (uint32_t)format | (numbers == 1 ? ATTRIB_INTEGER : numbers == 2 ? ATTRIB_SCALED : 0) |
+				(result >> 30 & 1 ? ATTRIB_SIGNED : 0);
+			// Whose element the fetch takes: the vertex's, one of two rates', or each instance's.
+			const uint32_t rate = source >> 24 & 3;
+			attribute.divisor =
+				rate == 1 || rate == 2 ? std::max<uint32_t>(registers[VGT_INSTANCE_STEP_RATE_0 + rate - 1], 1) : 1;
+			attribute.offset = place & 0xFFFF;
+			for (uint32_t k = 0; k < 4; k++)
+				attribute.selects[k] = result >> (9 + 3 * k) & 7;
+			if (buffer < GUEST_BUFFERS)
+				attributes.push_back(attribute);
+		}
+	}
+	return false;
+}
+
+float small_float(uint32_t bits, uint32_t mantissa_bits)
+{
+	const uint32_t exponent = bits >> mantissa_bits & 31, mantissa = bits & ((1u << mantissa_bits) - 1);
+	const float fraction = (float)mantissa / (float)(1u << mantissa_bits);
+	if (exponent == 0)
+		return std::ldexp(fraction, -14);
+	return exponent == 31 ? 65504.0f : std::ldexp(1 + fraction, (int)exponent - 15);
+}
+
+float component(uint32_t bits, uint32_t size, bool floats, uint32_t format)
+{
+	if (floats) {
+		if (size == 32) {
+			float value;
+			memcpy(&value, &bits, 4);
+			return value;
+		}
+		return size == 16 ? (bits >> 15 ? -1.0f : 1.0f) * small_float(bits & 0x7FFF, 10) : small_float(bits, size - 5);
+	}
+	const bool whole = format & (ATTRIB_INTEGER | ATTRIB_SCALED);
+	if (format & ATTRIB_SIGNED) {
+		const int32_t value = (int32_t)(bits << (32 - size)) >> (32 - size);
+		return whole ? (float)value : std::max(-1.0f, (float)value / (float)((1u << (size - 1)) - 1));
+	}
+	return whole ? (float)bits : (float)((double)bits / (double)((1ull << size) - 1));
+}
+
+void read_floats(const uint8_t *data, const VertexAttribute &attribute, float output[4])
+{
+	const Format &format = FORMATS[std::min<uint32_t>(attribute.format & 0x3F, 19)];
+	float values[6] = { 0, 0, 0, 1, 0, 1 };
+	uint32_t total = 0;
+	for (const uint8_t bits : format.bits)
+		total += bits;
+	if (format.bits[0] == 10 || format.bits[0] == 4) {
+		// Packed in one word, the first component lowest.
+		uint32_t word = 0;
+		for (uint32_t i = 0; i < total / 8; i++)
+			word = word << 8 | data[i];
+		uint32_t at = 0;
+		for (uint32_t i = 0; i < 4 && format.bits[i]; at += format.bits[i++])
+			values[i] = component(word >> at & ((1u << format.bits[i]) - 1), format.bits[i], format.floats, attribute.format);
+	} else {
+		for (uint32_t i = 0; i < 4 && format.bits[i]; i++) {
+			const uint32_t bytes = format.bits[i] / 8;
+			uint32_t word = 0;
+			for (uint32_t k = 0; k < bytes; k++)
+				word |= (uint32_t)data[i * bytes + (attribute.endian == ENDIAN_NONE ? k : bytes - 1 - k)] << 8 * k;
+			values[i] = component(word, format.bits[i], format.floats, attribute.format);
+		}
+	}
+	for (uint32_t i = 0; i < 4; i++)
+		output[i] = values[attribute.selects[i] < 6 ? attribute.selects[i] : 4];
+}
+
+// The element Xenos fetches the attribute with from the guest's own bytes, if it can.
+bool direct_element(const VertexAttribute &attribute, uint32_t stride, XsdkVertexElement &element)
+{
+	const Format &format = FORMATS[std::min<uint32_t>(attribute.format & 0x3F, 19)];
+	const bool bytes = format.direct == BYTES;
+	if (format.direct == NONE || attribute.per_instance || stride == 0 || stride % 4 || stride > STRIDE_MOST ||
+		attribute.offset % 4 || (attribute.endian == ENDIAN_NONE) != bytes)
+		return false;
+	uint32_t components = 0;
+	while (components < 4 && format.bits[components])
+		components++;
+	for (uint32_t i = 0; i < 4; i++)
+		if (attribute.selects[i] != (i < components ? i : i == 3 ? 5 : 4))
+			return false;
+	const uint32_t whole = attribute.format & (ATTRIB_INTEGER | ATTRIB_SCALED) ? 2 : 0;
+	const uint32_t kind = whole + (attribute.format & ATTRIB_SIGNED ? 1 : 0);
+	// Xenos counts a word's components from its low bits; the guest's first is in the high ones.
+	static const uint8_t bytes_order[4] = { XSDK_COMPONENT_W, XSDK_COMPONENT_Z, XSDK_COMPONENT_Y, XSDK_COMPONENT_X };
+	if (bytes) {
+		element.format = XSDK_VERTEX_UBYTE4N + kind;
+		memcpy(element.components, bytes_order, 4);
+	} else if (format.direct == SHORT2 || format.direct == XSDK_VERTEX_HALF2) {
+		element.format = format.direct == SHORT2 ? XSDK_VERTEX_USHORT2N + kind : (uint32_t)XSDK_VERTEX_HALF2;
+		memcpy(element.components, SHORTS_ORDER, 2);
+	} else if (format.direct == SHORT4 || format.direct == XSDK_VERTEX_HALF4) {
+		element.format = format.direct == SHORT4 ? XSDK_VERTEX_USHORT4N + kind : (uint32_t)XSDK_VERTEX_HALF4;
+		memcpy(element.components, SHORTS_ORDER, 4);
+	} else {
+		element.format = (uint32_t)format.direct;
+	}
+	element.offset_bytes = attribute.offset;
+	return true;
+}
+
+void set_usage(uint32_t location, XsdkVertexElement &element)
+{
+	// The usages xsdk's compiler gives a GLSL shader's locations.
+	element.usage = location == 0 ? XSDK_USAGE_POSITION : location == 1 ? XSDK_USAGE_COLOR : XSDK_USAGE_TEXCOORD;
+	element.usage_index = location < 2 ? 0 : location - 2;
+}
+
+struct Converted {
+	const VertexAttribute *attribute;
+	size_t element;
+};
+
+// Where each of the guest's vertex buffers is read from, if it isn't at its own address.
+uint32_t g_read_from[GUEST_BUFFERS];
+
+// Where a draw's vertices are copied to: the frame's block, or memory of their own.
+GpuUpload (*g_take)(uint32_t bytes) = gpu_upload_take;
+
+// Numbers of up to 10 bits, normalised, fit 16-bit ones.
+bool fits_shorts(const VertexAttribute *attribute)
+{
+	return attribute && !(attribute->format & (ATTRIB_INTEGER | ATTRIB_SCALED)) &&
+		!FORMATS[std::min<uint32_t>(attribute->format & 0x3F, 19)].floats &&
+		FORMATS[std::min<uint32_t>(attribute->format & 0x3F, 19)].bits[0] <= 10;
+}
+
+// Vectors of floats or 16-bit numbers for these attributes, count of each.
+bool convert(const uint32_t *registers, const std::vector<Converted> &items, uint32_t first, uint32_t count,
+	bool every_vertex, VertexStreams &streams, uint32_t stream)
+{
+	uint32_t size = 0;
+	for (const Converted &item : items)
+		size += fits_shorts(item.attribute) ? SHORT4_BYTES : FLOAT4_BYTES;
+	const GpuUpload memory = g_take(size * count);
+	if (!memory.words)
+		return false;
+	uint32_t place = 0;
+	for (const Converted &item : items) {
+		const VertexAttribute *const attribute = item.attribute;
+		const uint32_t *const buffer =
+			attribute ? &registers[ATTRIBUTE_BUFFERS + attribute->buffer * WORDS_PER_RESOURCE] : nullptr;
+		const uint32_t stride = buffer ? buffer[2] >> 11 & 0xFFFF : 0, bytes = buffer ? buffer[1] + 1 : 0;
+		const bool shorts = fits_shorts(attribute), signs = shorts && (attribute->format & ATTRIB_SIGNED);
+		const float steps = signs ? 32767.0f : 65535.0f;
+		for (uint32_t vertex = 0; vertex < count; vertex++) {
+			float value[4] = { 0, 0, 0, 1 };
+			const uint64_t at = attribute ? (uint64_t)(first + vertex) * stride + attribute->offset : 0;
+			if (buffer && buffer[0] && at + 1 <= bytes)
+				read_floats((const uint8_t *)mem::ptr(g_read_from[attribute->buffer] + (uint32_t)at), *attribute, value);
+			volatile uint32_t *const output = memory.words + (vertex * size + place) / 4;
+			if (shorts) {
+				uint32_t whole[4];
+				for (uint32_t k = 0; k < 4; k++)
+					whole[k] = (uint32_t)(int32_t)(value[k] * steps + (value[k] < 0 ? -0.5f : 0.5f)) & 0xFFFF;
+				output[0] = whole[0] << 16 | whole[1];
+				output[1] = whole[2] << 16 | whole[3];
+			} else {
+				uint32_t words[4];
+				memcpy(words, value, sizeof words);
+				for (uint32_t k = 0; k < 4; k++)
+					output[k] = words[k];
+			}
+		}
+		XsdkVertexElement &element = streams.layout.elements[item.element];
+		element.format = !shorts ? XSDK_VERTEX_FLOAT4 : signs ? XSDK_VERTEX_SHORT4N : XSDK_VERTEX_USHORT4N;
+		if (shorts)
+			memcpy(element.components, SHORTS_ORDER, sizeof SHORTS_ORDER);
+		element.stream = stream;
+		element.offset_bytes = place;
+		place += shorts ? SHORT4_BYTES : FLOAT4_BYTES;
+	}
+	streams.layout.strides[stream] = every_vertex ? size : 0;
+	xsdk_gpu_invalidate(memory.address, size * count);
+	streams.streams[stream] = { memory.address, size * count };
+	return true;
+}
+
+}
+
+bool vertex_attributes(const uint32_t *registers, std::vector<VertexAttribute> &attributes)
+{
+	attributes.clear();
+	const uint32_t address = registers[SQ_PGM_START_FS] << 8;
+	if (!address)
+		return false;
+	if (ld32(address) != FETCH_MAGIC)
+		return parse_microcode(registers, address, registers[SQ_PGM_START_FS + 1] << 3, attributes);
+	if (ld32(address + 4) > ATTRIBUTES_MOST)
+		return false;
+	const uint32_t count = ld32(address + 4);
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t at = address + FETCH_HEADER_BYTES + i * FETCH_ATTRIBUTE_BYTES;
+		const uint32_t place = ld32(at), format = ld32(at + 8), selects = ld32(at + 12);
+		VertexAttribute attribute = {};
+		attribute.semantic = place & 0xFF;
+		attribute.buffer = place >> 8 & 0xFF;
+		attribute.per_instance = (place >> 16 & 0xFF) != 0;
+		attribute.endian = (uint8_t)(place >> 24);
+		attribute.format = format & 0xFFFF;
+		attribute.divisor = std::max<uint32_t>(format >> 16, 1);
+		attribute.offset = ld32(at + 4);
+		for (uint32_t k = 0; k < 4; k++)
+			attribute.selects[k] = selects >> (24 - 8 * k) & 7;
+		if (attribute.endian == ENDIAN_DEFAULT) {
+			const uint8_t bits = FORMATS[std::min<uint32_t>(format & 0x3F, 19)].bits[0];
+			attribute.endian = bits == 8 || bits == 4 ? 0 : bits == 16 ? 1 : 2;
+		}
+		if (attribute.buffer < GUEST_BUFFERS)
+			attributes.push_back(attribute);
+	}
+	return true;
+}
+
+namespace {
+
+bool copy_streams(const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance, VertexStreams &streams)
+{
+	memset(streams.layout.strides, 0, sizeof streams.layout.strides);
+	streams.count = 0;
+	streams.layout.elements.resize(inputs.size());
+	// Compared as bytes, padding too.
+	memset(streams.layout.elements.data(), 0, inputs.size() * sizeof(XsdkVertexElement));
+	int stream_of[GUEST_BUFFERS];
+	std::fill(std::begin(stream_of), std::end(stream_of), -1);
+	static std::vector<Converted> per_vertex, constant;
+	per_vertex.clear();
+	constant.clear();
+	for (size_t location = 0; location < inputs.size(); location++) {
+		XsdkVertexElement &element = streams.layout.elements[location];
+		set_usage((uint32_t)location, element);
+		const auto found = std::find_if(attributes.begin(), attributes.end(),
+			[&](const VertexAttribute &attribute) { return attribute.semantic == inputs[location]; });
+		if (found == attributes.end()) {
+			constant.push_back({ nullptr, location });
+			continue;
+		}
+		const uint32_t *const buffer = &registers[ATTRIBUTE_BUFFERS + found->buffer * WORDS_PER_RESOURCE];
+		const uint32_t stride = buffer[2] >> 11 & 0xFFFF;
+		if (found->per_instance || !buffer[0] || !stride) {
+			constant.push_back({ &*found, location });
+		} else if (direct_element(*found, stride, element)) {
+			int &stream = stream_of[found->buffer];
+			if (stream < 0) {
+				stream = (int)streams.count++;
+				streams.layout.strides[stream] = stride;
+				const uint64_t begin = (uint64_t)range.first * stride, whole = buffer[1] + 1ull;
+				const uint32_t wanted = range.count * stride;
+				const uint32_t given = begin >= whole ? 0 : (uint32_t)std::min<uint64_t>(whole - begin, wanted) & ~3u;
+				const GpuUpload memory = g_take(wanted);
+				if (!memory.words)
+					return false;
+				const volatile uint32_t *const from = (const volatile uint32_t *)mem::ptr(g_read_from[found->buffer] + (uint32_t)begin);
+				for (uint32_t i = 0; i < given / 4; i++)
+					memory.words[i] = from[i];
+				for (uint32_t i = given / 4; i < wanted / 4; i++)
+					memory.words[i] = 0;
+				xsdk_gpu_invalidate(memory.address, wanted);
+				streams.streams[stream] = { memory.address, wanted };
+			}
+			element.stream = (uint32_t)stream;
+		} else {
+			per_vertex.push_back({ &*found, location });
+		}
+		if (streams.count > VERTEX_LAYOUT_STREAMS - 2)
+			return false;
+	}
+	if (!per_vertex.empty()) {
+		const uint32_t stream = streams.count++;
+		if (!convert(registers, per_vertex, range.first, range.count, true, streams, stream))
+			return false;
+	}
+	if (!constant.empty()) {
+		// One element every vertex reads: a stride of 0.
+		const uint32_t stream = streams.count++;
+		const uint32_t divisor = constant[0].attribute ? constant[0].attribute->divisor : 1;
+		if (!convert(registers, constant, instance / divisor, 1, false, streams, stream))
+			return false;
+	}
+	return true;
+}
+
+// Vertices of draws that repeat, copied once into memory of their own. It is made of parts, filled one after the other;
+// once they take all they may, one no draw has read for a while is emptied for more.
+enum : uint32_t {
+	KEPT_PARTS = 48,
+	KEPT_PART_BYTES = 1 << 20,
+	KEPT_MOST_BYTES = 24 << 20,
+	KEPT_LARGEST_BYTES = 6 << 20,
+	IDLE_FRAMES = 30,
+	// Not drawn for this long, a part's memory goes back; and how long none is asked for after there was none.
+	UNUSED_FRAMES = 300,
+	NO_MEMORY_FRAMES = 60,
+	KEPT_ALIGNMENT = 32,
+	// A draw whose vertices are the same a second time is taken to stay so.
+	SAME_TIMES = 2,
+	// How often all of a kept draw's vertices are compared, and the words compared at every other draw.
+	FRAMES_PER_CHECK = 16,
+	SAMPLED = 8,
+	// In 8-byte words: what a layout's few quads take is always compared whole.
+	SMALL = 64,
+	EMULATOR_PAGE = 65536,
+	ENTRIES_MOST = 4096,
+};
+
+struct Source {
+	uint32_t address, bytes;
+};
+
+struct Kept {
+	VertexStreams streams;
+	std::vector<Source> sources;
+	uint64_t contents, sampled, checked, used;
+	uint32_t same;
+	// The parts its streams are in, a bit each; 0 while it isn't kept.
+	uint64_t parts;
+};
+
+std::unordered_map<uint64_t, Kept> g_kept;
+struct Part {
+	volatile uint32_t *words;
+	uint32_t bytes;
+	// Times it was emptied, and the last frame it was read.
+	uint32_t generation;
+	uint64_t frame;
+};
+Part g_parts[KEPT_PARTS];
+uint32_t g_part_count, g_part, g_part_used, g_kept_kicks;
+// The parts taken from since it was last cleared.
+uint64_t g_parts_taken;
+uint64_t g_no_memory_till;
+VertexTotals g_vertex_totals;
+
+// Draws whose vertices come from a file and are kept: nothing about them can change while the registers and the fetch
+// shader that name them are the same.
+struct KnownDraw {
+	const std::vector<uint8_t> *inputs;
+	VertexRange range;
+	uint32_t instance, erased, buffer_count;
+	uint32_t buffers[GUEST_BUFFERS][4];
+	std::vector<VertexAttribute> attributes;
+	Kept *kept;
+};
+constexpr uint32_t KNOWN_BITS = 9;
+KnownDraw g_known[1 << KNOWN_BITS];
+// Times entries were taken out of g_kept.
+uint32_t g_erased;
+
+uint64_t mix(uint64_t hash, uint64_t value)
+{
+	hash = (hash ^ value) * 0x9E3779B97F4A7C15ull;
+	return hash ^ hash >> 32;
+}
+
+uint64_t hash_sources(const std::vector<Source> &sources, bool all)
+{
+	uint64_t hash = 1;
+	for (const Source &source : sources) {
+		const uint64_t *const words = (const uint64_t *)mem::ptr(source.address & ~7u);
+		const uint32_t count = ((source.address & 7) + source.bytes + 7) / 8;
+		const uint32_t step = all || count <= SMALL ? 1 : count / SAMPLED;
+		for (uint32_t i = 0; i < count; i += step)
+			hash = mix(hash, words[i]);
+	}
+	return hash;
+}
+
+// Takes what is in a part out of the table.
+void empty_part(uint32_t index)
+{
+	std::erase_if(g_kept, [&](const auto &item) { return item.second.parts >> index & 1; });
+	g_erased++;
+	g_parts[index].generation++;
+}
+
+// Makes room for this many bytes in a part of their own to fill next; false if draws still read all there is.
+bool next_part(uint32_t size)
+{
+	const uint32_t bytes = std::max<uint32_t>(size, KEPT_PART_BYTES);
+	uint32_t place = 0;
+	while (place < g_part_count && g_parts[place].words)
+		place++;
+	if (place < KEPT_PARTS && g_vertex_totals.bytes + bytes <= KEPT_MOST_BYTES && gpu_upload_frame() >= g_no_memory_till) {
+		volatile uint32_t *const words = xsdk_gpu_alloc(bytes);
+		if (!words)
+			g_no_memory_till = gpu_upload_frame() + NO_MEMORY_FRAMES;
+		if (words) {
+			g_part = place;
+			g_part_count = std::max(g_part_count, place + 1);
+			g_parts[g_part] = { words, bytes, g_parts[g_part].generation, gpu_upload_frame() };
+			g_vertex_totals.bytes += bytes;
+			g_part_used = 0;
+			return true;
+		}
+	}
+	uint32_t oldest = KEPT_PARTS;
+	for (uint32_t i = 0; i < g_part_count; i++)
+		if (g_parts[i].words && g_parts[i].bytes >= size && g_parts[i].frame + IDLE_FRAMES <= gpu_upload_frame() &&
+			(oldest == KEPT_PARTS || g_parts[i].frame < g_parts[oldest].frame))
+			oldest = i;
+	if (oldest == KEPT_PARTS)
+		return false;
+	empty_part(oldest);
+	g_part = oldest;
+	g_part_used = 0;
+	return true;
+}
+
+// Memory in the part being filled, for vertices to stay in.
+GpuUpload take_kept(uint32_t bytes)
+{
+	const uint32_t size = (bytes + KEPT_ALIGNMENT - 1) & ~(KEPT_ALIGNMENT - 1);
+	XsdkGpuStats stats;
+	xsdk_gpu_stats(&stats);
+	if (stats.kicks != g_kept_kicks) {
+		// As in gpu_upload.cpp: X360 Mobile can lose what is written to a page the GPU has read from.
+		g_kept_kicks = stats.kicks;
+		g_part_used = (g_part_used + EMULATOR_PAGE - 1) & ~(EMULATOR_PAGE - 1);
+	}
+	if (size > KEPT_LARGEST_BYTES)
+		return {};
+	if ((!g_part_count || g_part_used + size > g_parts[g_part].bytes) && !next_part(size))
+		return {};
+	Part &part = g_parts[g_part];
+	const GpuUpload taken = { part.words + g_part_used / 4, xsdk_gpu_address(part.words) + g_part_used };
+	g_part_used += size;
+	part.frame = gpu_upload_frame();
+	g_parts_taken |= 1ull << g_part;
+	return taken;
+}
+
+}
+
+GpuUpload kept_take(uint32_t bytes, KeptPlace &place)
+{
+	const GpuUpload taken = take_kept(bytes);
+	place = { g_part, g_parts[g_part].generation };
+	return taken;
+}
+
+bool kept_there(const KeptPlace &place)
+{
+	if (g_parts[place.part].generation != place.generation)
+		return false;
+	g_parts[place.part].frame = gpu_upload_frame();
+	return true;
+}
+
+uint64_t kept_hash(uint32_t address, uint32_t bytes, bool all)
+{
+	static std::vector<Source> one(1);
+	one[0] = { address, bytes };
+	return hash_sources(one, all);
+}
+
+namespace {
+
+// The registers that name a buffer: its address, bytes and stride. What the draw reads of them is all there is to compare.
+void buffer_words(const uint32_t *registers, uint32_t buffer, uint32_t words[3])
+{
+	memcpy(words, &registers[ATTRIBUTE_BUFFERS + buffer * WORDS_PER_RESOURCE], 3 * 4);
+}
+
+bool same_attribute(const VertexAttribute &a, const VertexAttribute &b)
+{
+	return a.semantic == b.semantic && a.buffer == b.buffer && a.per_instance == b.per_instance && a.endian == b.endian &&
+		a.format == b.format && a.divisor == b.divisor && a.offset == b.offset && !memcmp(a.selects, b.selects, 4);
+}
+
+bool known_draw(const KnownDraw &known, const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance)
+{
+	if (known.inputs != &inputs || known.range.first != range.first || known.range.count != range.count ||
+		known.instance != instance ||
+		!std::equal(known.attributes.begin(), known.attributes.end(), attributes.begin(), attributes.end(), same_attribute))
+		return false;
+	for (uint32_t i = 0; i < known.buffer_count; i++) {
+		uint32_t words[3];
+		buffer_words(registers, known.buffers[i][0], words);
+		if (memcmp(words, &known.buffers[i][1], sizeof words))
+			return false;
+	}
+	return true;
+}
+
+void remember(KnownDraw &known, Kept &kept, const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance)
+{
+	known = { &inputs, range, instance, g_erased, 0, {}, attributes, &kept };
+	uint32_t buffers = 0;
+	for (const VertexAttribute &attribute : attributes) {
+		if (buffers >> attribute.buffer & 1)
+			continue;
+		buffers |= 1u << attribute.buffer;
+		uint32_t *const words = known.buffers[known.buffer_count++];
+		words[0] = attribute.buffer;
+		buffer_words(registers, attribute.buffer, &words[1]);
+	}
+}
+
+void use(Kept &kept, uint64_t frame)
+{
+	kept.used = frame;
+	for (uint64_t left = kept.parts; left; left &= left - 1)
+		g_parts[std::countr_zero(left)].frame = frame;
+	g_vertex_totals.kept++;
+}
+
+}
+
+void vertex_stream_trim(bool memory_short)
+{
+	const uint64_t frame = gpu_upload_frame(), unused = memory_short ? IDLE_FRAMES : UNUSED_FRAMES;
+	for (uint32_t i = 0; i < g_part_count; i++) {
+		Part &part = g_parts[i];
+		if (!part.words || part.frame + unused > frame)
+			continue;
+		empty_part(i);
+		xsdk_gpu_free(part.words);
+		g_vertex_totals.bytes -= part.bytes;
+		part.words = nullptr;
+		// So that nothing is put there, if it is the one being filled.
+		part.bytes = 0;
+	}
+}
+
+uint32_t vertex_stream_kept_bytes() { return g_vertex_totals.bytes; }
+
+VertexTotals vertex_stream_totals()
+{
+	const VertexTotals totals = g_vertex_totals;
+	g_vertex_totals.kept = g_vertex_totals.copied = 0;
+	return totals;
+}
+
+bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance, const VertexStreams *&streams)
+{
+	const uint64_t frame = gpu_upload_frame();
+	const uint32_t place = (uint32_t)(mix(mix((uintptr_t)&inputs, (uint64_t)range.first << 32 | range.count),
+		registers[ATTRIBUTE_BUFFERS + (attributes.empty() ? 0 : attributes[0].buffer) * WORDS_PER_RESOURCE]) >> (32 - KNOWN_BITS)) &
+		((1u << KNOWN_BITS) - 1);
+	KnownDraw &known = g_known[place];
+	if (known.kept && known.erased == g_erased && known.kept->parts && known_draw(known, registers, attributes, inputs, range, instance)) {
+		use(*known.kept, frame);
+		streams = &known.kept->streams;
+		return true;
+	}
+	static VertexStreams copied;
+	static std::vector<Source> sources;
+	sources.clear();
+	uint64_t key = mix(mix(range.first, range.count), instance);
+	uint32_t buffers = 0;
+	// Buffers whose vertices are in a file, never change, and are only read to be kept.
+	struct Fixed {
+		uint32_t buffer, begin, bytes;
+	};
+	static std::vector<Fixed> fixed;
+	fixed.clear();
+	for (const uint8_t input : inputs) {
+		key = mix(key, input);
+		for (const VertexAttribute &attribute : attributes)
+			if (attribute.semantic == input) {
+				key = mix(key, (uint64_t)attribute.format << 32 | attribute.offset);
+				key = mix(key, (uint64_t)attribute.divisor << 40 | (uint64_t)attribute.endian << 32 | attribute.buffer << 24 |
+						(uint32_t)attribute.per_instance << 16 | attribute.selects[0] << 12 | attribute.selects[1] << 8 |
+						attribute.selects[2] << 4 | attribute.selects[3]);
+				const uint32_t *const buffer = &registers[ATTRIBUTE_BUFFERS + attribute.buffer * WORDS_PER_RESOURCE];
+				const uint32_t stride = buffer[2] >> 11 & 0xFFFF;
+				key = mix(key, (uint64_t)buffer[0] << 32 | buffer[1]);
+				key = mix(key, stride);
+				const uint32_t bit = 1u << attribute.buffer;
+				if (buffer[0] && !(buffers & bit)) {
+					const bool one = attribute.per_instance || !stride;
+					const uint64_t begin = one ? (uint64_t)(instance / attribute.divisor) * stride : (uint64_t)range.first * stride;
+					const uint64_t whole = buffer[1] + 1ull, wanted = one ? std::max<uint32_t>(stride, 16) : range.count * stride;
+					g_read_from[attribute.buffer] = buffer[0];
+					if (begin < whole) {
+						const uint32_t given = (uint32_t)std::min(whole - begin, wanted);
+						if (streamed(buffer[0]))
+							fixed.push_back({ attribute.buffer, (uint32_t)begin, given });
+						else
+							sources.push_back({ buffer[0] + (uint32_t)begin, given });
+					}
+				}
+				buffers |= bit;
+				break;
+			}
+	}
+	if (g_kept.size() > ENTRIES_MOST) {
+		std::erase_if(g_kept, [](const auto &item) { return !item.second.parts; });
+		g_erased++;
+	}
+	const auto [found, fresh] = g_kept.try_emplace(key);
+	Kept &kept = found->second;
+	if (fresh) {
+		kept.same = 0;
+		kept.contents = 0;
+		kept.parts = 0;
+		kept.used = 0;
+	}
+	if (kept.parts) {
+		const bool check = kept.checked + FRAMES_PER_CHECK <= frame;
+		if (hash_sources(kept.sources, false) == kept.sampled &&
+			(!check || hash_sources(kept.sources, true) == kept.contents)) {
+			if (check)
+				kept.checked = frame;
+			use(kept, frame);
+			if (kept.sources.empty())
+				remember(known, kept, registers, attributes, inputs, range, instance);
+			streams = &kept.streams;
+			return true;
+		}
+		// Its old copy may be waiting to be drawn, so it stays till its part is emptied.
+		kept.parts = 0;
+		kept.same = 0;
+	}
+	for (const Fixed &item : fixed) {
+		const uint32_t read = streamed_read(item.buffer, g_read_from[item.buffer] + item.begin, item.bytes);
+		if (!read)
+			return false;
+		g_read_from[item.buffer] = read - item.begin;
+	}
+	const uint64_t contents = hash_sources(sources, true);
+	kept.same = kept.contents == contents ? kept.same + 1 : 0;
+	kept.contents = contents;
+	kept.used = frame;
+	g_vertex_totals.copied++;
+	if (kept.same >= SAME_TIMES || (!fixed.empty() && sources.empty())) {
+		// Emptying a part takes entries out of the table, but never this one, which is in none.
+		g_take = take_kept;
+		g_parts_taken = 0;
+		const bool made = copy_streams(registers, attributes, inputs, range, instance, kept.streams);
+		g_take = gpu_upload_take;
+		if (made) {
+			kept.parts = g_parts_taken;
+			kept.sources = sources;
+			kept.sampled = hash_sources(sources, false);
+			// Spread, so they aren't all compared in one frame.
+			kept.checked = frame - key % FRAMES_PER_CHECK;
+			streams = &kept.streams;
+			return true;
+		}
+		kept.same = 0;
+	}
+	streams = &copied;
+	return copy_streams(registers, attributes, inputs, range, instance, copied);
+}

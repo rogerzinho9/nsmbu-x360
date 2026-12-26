@@ -1,0 +1,109 @@
+# Arquitetura
+
+```
+RPX do jogo ──recomp.py (PC)──> C ──xsdk-gcc──> libgamecode.a ─┐
+nsmbu-recomp/runtime (HLE do Cafe OS e do GX2) ────────────────┼──> nsmbu.xex
+nsmbu-x360 (memória, threads, vídeo, áudio, controle) ─────────┘
+shaders do jogo ──make_shader_pack.py (PC)──> microcódigo Xenos otimizado ──> shaders.bin ao lado do .xex
+```
+
+## Decisões
+
+**A memória do jogo usa os próprios endereços.** Wii U e 360 são PowerPC big-endian. Com a base em 0, um load do jogo
+vira um `lwz`, sem soma nem troca de bytes. Para isso, o heap do newlib tem limite de 31 MB (`xsdk_sbrk_max_bytes`);
+sem o limite, ele reservaria a faixa da MEM2. O `.text` do jogo fica só reservado, sem ocupar memória: o código usa os
+endereços dele, mas nunca lê o conteúdo.
+
+**MEM1 e foreground bucket mudam de lugar.** No Wii U ficam em `0xF4000000` e `0xE0000000`. No 360 essas faixas são
+visões da memória física. Os novos endereços estão em `x360_memory_map.h`.
+
+**Tudo abaixo de `0x30000000`.** O X360 Mobile recusa reservas a partir dali (`0xC000000D`). Não se sabe se o console
+também recusa.
+
+**Dois ajustes existem só por causa do Xenia.** Ele traduz cada função inteira num buffer de tamanho fixo. Quando uma
+função termina saltando para outra mais à frente, ele junta as duas e estoura o buffer. `tools/tail_branches.py` passa
+esses saltos por trampolins, no `.xex` já ligado. `tools/post_recomp.py` também divide as funções com mais de 800 linhas
+de C. O console roda o código com ou sem isso.
+
+**O `post_recomp.py` também corrige um erro do recompilador.** Em 125 funções, a entrada por tabela de saltos pulava a
+carga dos registradores.
+
+**Um `float` vai da memória ao registrador com `lfs`, sem passar por inteiro.** O GCC 15.3 para `-mcpu=cell` compila
+errado parte das conversões de `uint32_t` para `float` por `memcpy`: grava 4 bytes e lê 8, e o número vira outro. As
+matrizes de câmera saíam zeradas e nada aparecia na tela. O `stage.py` troca essas funções do `ppc.h` por `lfs` e `stfs`,
+as mesmas instruções do Wii U, e o `post_recomp.py` faz o mesmo no código do jogo. Evite esse `memcpy` em código novo.
+
+**Os saves ficam num pacote de conteúdo.** `game:\` pode ser só leitura, então `src/platform/save_x360.cpp` abre o pacote
+`nsmbu` como a unidade `save:`.
+
+**Os objetos `thread_local` são destruídos antes da memória deles.** `src/platform/thread_exit_order.cpp` garante essa
+ordem; sem ele, uma thread que terminava podia derrubar o jogo.
+
+**O jogo reserva menos memória.** `tools/memory_patches.py` muda constantes do código para encolher reservas pensadas para
+o Wii U, como o cache do mapa (180 para 64 MB) e o heap de som (240 para 12 MB).
+
+**Uma página só tem memória enquanto um heap a usa.** Os 496 MB de endereços da MEM2 são só reservados. `guest_memory.c`
+dá memória a uma página quando um heap entrega o bloco e a retoma quando falta. Os 288 MB são uma meta: acima deles o jogo
+continua, e o log avisa.
+
+**Uma textura não fica duas vezes na memória.** Depois de alguns quadros de uso, a cópia do jogo de uma textura comprimida
+devolve a memória e só a da GPU fica (`texture_cache.cpp`, `guest_memory_take`).
+
+**Os mundos do mapa são lidos do disco.** O mapa mantém os nove mundos carregados, 130 MB. `shrink_assets.py` separa os dados
+da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x40000000 são nomes para os bytes desse arquivo
+(`streamed_data.cpp`), lidos no primeiro desenho.
+
+**A cena é desenhada em 1024x576**, para caber na eDRAM de uma vez, e as sombras em 1024x256. O desfoque do fundo, o FXAA e a
+imagem do GamePad não são feitos.
+
+**Os mapas de luz são refeitos em rodízio.** São cerca de 50 texturas de 48x48, uma passagem cada. As que não mudam são
+aproveitadas; com a câmera girando, cada uma é refeita a cada 4 quadros (`light_can_wait`).
+
+**`GX2CopySurface` também copia de memória para memória.** O jogo monta na CPU as duas tabelas que geram os mapas de luz e pede
+essa cópia uma vez, ao abrir. Sem ela, a cena perde a luz direta e fica azulada.
+
+**O runtime é copiado, não alterado.** `tools/stage.py` copia o runtime e o Cemu para `build/stage` e troca ali o que é de
+PC: anula os byteswaps, refaz o `mfcr` e muda a memória e as threads. Se um arquivo novo trocar bytes por conta própria, o
+script para. O `nsmbu-recomp` continua atualizável por `git pull`.
+
+**C primeiro, assembly depois.** O recompilador já gera C, o que basta para o primeiro boot. Espresso e Xenon têm quase
+o mesmo conjunto de instruções, então traduzir direto para assembly reduziria tamanho e custo. As instruções
+paired-single são a exceção. Só vale fazer isso se as medições do estágio 2 pedirem.
+
+**Shaders: Latte → SPIR-V → Xenos.** `src/render/latte_shader.cpp` gera o SPIR-V e o xsc, o microcódigo. O mesmo código
+roda no PC, para o `shaders.bin`, e no 360, para o que faltar nele. Otimizar corta mais da metade do tamanho numa
+amostra, mas é lento demais para fazer durante o jogo.
+
+**Um shader por número de ossos.** O Xenos tem 64 registradores por shader, e 199 vertex shaders do jogo passavam disso.
+Todos desviam conforme o número de ossos, que é constante no desenho. Com uma versão para cada valor, cabem e ficam com
+cerca de um terço do tamanho.
+
+**Campos de bits saem da CPU.** O Xenos não tem ALU inteira e um float guarda 24 bits. Quando um shader extrai bits de uma
+constante, o tradutor registra o campo (`LatteShader::bit_fields`) e `latte_draw.cpp` envia o valor pronto.
+
+**Vários alvos no mesmo endereço.** O jogo reusa a MEM1 dentro do quadro: o mesmo endereço é cor de 1280x720, depois de
+640x360, depois profundidade. `render_targets.cpp` guarda uma textura para cada uso; a primeira da lista é a atual.
+
+**Cada envio de comandos fecha a página de uploads.** O X360 Mobile perde o que a CPU escreve numa página que a GPU já leu.
+Quando o xsdk envia comandos, `gpu_upload_take` passa à página seguinte (`PAGE_BYTES`).
+
+Para examinar um quadro, compile com `X360_TRACE_FRAME=480`: um quadro a cada 480 vai inteiro para o log, desenho por desenho.
+
+## Riscos, do maior para o menor
+
+1. **Memória.** O Wii U dá 1 GB ao jogo. O 360 deixa 480 MB para tudo, inclusive o executável, e o mapa reserva 288 MB
+   para a MEM2. Medido no emulador: 276 MB na abertura e 289 MB no mapa. Pelas medidas do resto, cabem uns 336 MB num
+   console, mas isso é conta, não teste. As fases ainda não foram medidas. `-DX360_MEASURE_MEMORY=ON` tira a meta de
+   288 MB; **isso só serve para o emulador**.
+2. **Shaders.** São 2.676 diferentes. Dois pixel shaders conhecidos (1413 e 1419 do teste) dão resultado errado em
+   operações inteiras bit a bit.
+3. **Tamanho do executável.** São 81.493 funções na versão europeia original (`eu_v0`). O `.xex` tem 48 MB,
+   dentro do orçamento de 64 MB. A tabela de despacho ocupa cerca de 10,7 MB e pode ser compactada.
+4. **eDRAM de 10 MB.** Alvos grandes ou múltiplos precisam de tiling, e cada leitura de um alvo exige um resolve.
+5. **CPU.** O Xenon executa em ordem e sofre com o C gerado, que guarda registradores do jogo na memória entre chamadas.
+
+## Cuidado com a ordem dos bytes
+
+Compilar não basta. O código em `runtime/src` e `vendor/cemu` foi escrito para host little-endian. Procure por
+`__builtin_bswap*`, `_swapEndian*`, `betype.h` e por `memcpy` entre memória do jogo e structs do host. O `ppc.h` daqui
+resolve apenas os acessos feitos por `ld*` e `st*`.

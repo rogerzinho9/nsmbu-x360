@@ -1,0 +1,23 @@
+// The game's textures on the GPU, made from guest memory when a draw first reads them.
+#ifndef X360_TEXTURE_CACHE_H
+#define X360_TEXTURE_CACHE_H
+
+#include <cstdint>
+
+#include "xsdk/texture.h"
+
+// What a draw's texture registers name, ready for xsdk_gpu_set_texture: one the game loaded, or a buffer it drew. A
+// white one of the shader's dimension (LATTE_TEXTURE_*) stands in for what isn't done. It may leave eDRAM, so it goes
+// before targets_begin.
+XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension);
+// The game wrote guest memory there.
+void texture_cache_invalidate(uint32_t address, uint32_t bytes);
+
+// Frees what no draw has read for a while, sooner if memory is short. Between frames, also in those that draw nothing.
+void texture_cache_trim(bool memory_short);
+// What the textures take of the GPU's memory.
+uint64_t texture_cache_bytes();
+// Logs what the textures take, and how much of the game's own copies was let go.
+void texture_cache_log_use();
+
+#endif

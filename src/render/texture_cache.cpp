@@ -1,0 +1,422 @@
+#include "texture_cache.h"
+
+#include <algorithm>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include "core/runtime.h"
+#include "gpu_upload.h"
+#include "guest_memory.h"
+#include "latte_shader.h"
+#include "latte_texture.h"
+#include "render_targets.h"
+#include "streamed_data.h"
+#include "xsdk/gpu.h"
+
+namespace {
+
+constexpr uint32_t SAMPLED_WORDS = 1024;
+// GX2's tile modes from here on are tiled; those before are rows.
+constexpr uint32_t TILED_FIRST = 2;
+// A compressed texture's guest copy is let go once this many frames have drawn it unchanged, if it is this large.
+constexpr uint32_t FRAMES_TO_TAKE = 4, TAKEN_LEAST_BYTES = 16 << 10;
+// How often what nothing draws is looked for, and for how long it wasn't.
+constexpr uint32_t FRAMES_PER_SWEEP = 64, FRAMES_UNUSED = 600, FRAMES_UNUSED_SHORT = 8;
+// How long until one there was no memory for is tried again.
+constexpr uint32_t FRAMES_TO_RETRY = 30;
+constexpr uint32_t TILE_ROWS = 32, BLOCK_SIDE = 4, STREAMED_ALIGNMENT = 0x2000;
+constexpr uint32_t STAND_IN_SIZE = 4, SOLIDS_MOST = 64;
+
+struct Cached {
+	XsdkTexture texture;
+	uint32_t address, bytes;
+	uint64_t contents, used;
+	uint32_t frames;
+	// How many of the game's writes were looked at for this one.
+	uint32_t writes;
+	// taken: the guest's copy is gone, so this one can't be made again.
+	bool made, taken;
+	// There was no memory for it: when to try again; 0 if that isn't why.
+	uint64_t retry;
+};
+
+struct InfoHash {
+	size_t operator()(const LatteTextureInfo &info) const
+	{
+		return (info.address >> 8) * 2654435761u ^ info.format * 31 ^ info.width << 16 ^ info.height ^ info.selects[3] << 8;
+	}
+};
+
+std::unordered_map<LatteTextureInfo, Cached, InfoHash> g_textures;
+
+// What registers named lately, so that the draws after needn't look it up. It stays while nothing was made, replaced or
+// freed (`changes`) and, unless the texture can't change any more (`fixed`), for the frame.
+struct Known {
+	uint32_t words[7];
+	uint32_t changes;
+	uint64_t frame;
+	Cached *cached;
+	XsdkTexture texture;
+	uint8_t dimension;
+	bool fixed;
+};
+constexpr uint32_t KNOWN_BITS = 10;
+Known g_known[1 << KNOWN_BITS];
+uint32_t g_changes = 1;
+
+// Where the game said it wrote, the last of them; and how many came before those. It says so many times a frame, so each
+// texture looks for itself among them when it is drawn.
+struct Written {
+	uint32_t address;
+	uint64_t end;
+};
+constexpr uint32_t WRITES_MOST = 512;
+std::vector<Written> g_writes;
+uint32_t g_writes_gone;
+
+// Whether any was on this texture since the last call for it that said no, or the last mark_seen.
+bool written(Cached &cached)
+{
+	const uint32_t count = g_writes_gone + (uint32_t)g_writes.size();
+	if (cached.writes < g_writes_gone)
+		return true;
+	for (uint32_t i = cached.writes; i < count; i++) {
+		const Written &write = g_writes[i - g_writes_gone];
+		if (cached.address < write.end && (uint64_t)cached.address + cached.bytes > write.address)
+			return true;
+	}
+	cached.writes = count;
+	return false;
+}
+
+void mark_seen(Cached &cached) { cached.writes = g_writes_gone + (uint32_t)g_writes.size(); }
+
+uint32_t changes() { return g_changes + guest_memory_returned() + targets_made(); }
+
+// Replaced ones the GPU may still read.
+std::vector<std::pair<XsdkTexture, uint64_t>> g_retired;
+
+uint32_t base_bytes(const LatteTextureInfo &info)
+{
+	LatteTextureFormat format;
+	if (!latte_texture_format(info.format, format))
+		return 0;
+	const uint32_t rows = format.blocks ? (info.height + 3) / 4 : info.height;
+	return info.pitch * rows * format.block_bytes * info.slices;
+}
+
+// The least the levels below the base take, from mip_address on.
+uint32_t mip_bytes(const LatteTextureInfo &info)
+{
+	LatteTextureFormat format;
+	if (!info.mip_address || !latte_texture_format(info.format, format))
+		return 0;
+	uint32_t bytes = 0;
+	for (uint32_t level = 1; level < info.levels; level++)
+		bytes += (std::max<uint32_t>(info.width >> level, 1) + 3) / 4 * ((std::max<uint32_t>(info.height >> level, 1) + 3) / 4) *
+			format.block_bytes * info.slices;
+	return bytes;
+}
+
+bool compressed(const LatteTextureInfo &info)
+{
+	LatteTextureFormat format;
+	return latte_texture_format(info.format, format) && format.blocks;
+}
+
+// Lets go of the guest's copy of a texture that came with the game and only the GPU reads: compressed and tiled, which the
+// game's own code never writes texel by texel.
+void take_source(const LatteTextureInfo &info, Cached &cached)
+{
+	if (cached.taken || !cached.made || cached.bytes < TAKEN_LEAST_BYTES || info.tile_mode < TILED_FIRST || !compressed(info))
+		return;
+	guest_memory_take(info.address, cached.bytes);
+	cached.taken = guest_memory_taken(info.address, cached.bytes);
+	if (cached.taken)
+		guest_memory_take(info.mip_address, mip_bytes(info));
+}
+
+// Words spread over the base level, so a texture the game wrote again is told from one it only named.
+uint64_t sample_contents(const LatteTextureInfo &info, uint32_t bytes)
+{
+	const uint32_t *const words = (const uint32_t *)mem::ptr(info.address);
+	const uint32_t count = bytes / 4, step = count > SAMPLED_WORDS ? count / SAMPLED_WORDS : 1;
+	uint64_t hash = 0xCBF29CE484222325ull;
+	for (uint32_t i = 0; i < count; i += step)
+		hash = (hash ^ words[i]) * 0x100000001B3ull;
+	return hash;
+}
+
+void free_retired()
+{
+	std::erase_if(g_retired, [](std::pair<XsdkTexture, uint64_t> &item) {
+		if (item.second + GPU_UPLOAD_FRAMES > gpu_upload_frame())
+			return false;
+		xsdk_texture_free(&item.first);
+		return true;
+	});
+}
+
+// Frees what no draw has read for this many frames, but not what the game may still draw and can't be made again.
+void free_unused(uint64_t frames)
+{
+	for (auto it = g_textures.begin(); it != g_textures.end();) {
+		const Cached &cached = it->second;
+		const bool gone = cached.taken && !guest_memory_taken(it->first.address, cached.bytes);
+		if (cached.made && (gone || !cached.taken) &&
+			cached.used + (gone ? GPU_UPLOAD_FRAMES + 1 : frames) <= gpu_upload_frame()) {
+			xsdk_texture_free(&it->second.texture);
+			it = g_textures.erase(it);
+			g_changes++;
+		} else {
+			++it;
+		}
+	}
+}
+
+void set_channels(const uint32_t selects[4], XsdkTexture &texture)
+{
+	static const uint32_t channels[8] = { XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN, XSDK_CHANNEL_BLUE, XSDK_CHANNEL_ALPHA,
+		XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ONE, XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ZERO };
+	uint32_t swizzle[4];
+	for (uint32_t i = 0; i < 4; i++)
+		swizzle[i] = channels[selects[i]];
+	xsdk_texture_swizzle(&texture, swizzle);
+}
+
+XsdkTexture stand_in(uint8_t dimension)
+{
+	static XsdkTexture textures[3];
+	static bool made[3];
+	const uint32_t which = dimension == LATTE_TEXTURE_CUBE ? 2 : dimension == LATTE_TEXTURE_2D ? 0 : 1;
+	XsdkTexture &texture = textures[which];
+	if (!made[which]) {
+		made[which] = true;
+		if (which == 0)
+			xsdk_texture_init(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, STAND_IN_SIZE, 1, true);
+		else if (which == 1)
+			xsdk_texture_init_3d(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, STAND_IN_SIZE, 1);
+		else
+			xsdk_texture_init_cube(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, 1);
+		volatile uint32_t *const texels = xsdk_gpu_alloc(texture.size_bytes);
+		if (texels) {
+			for (uint32_t i = 0; i < texture.size_bytes / 4; i++)
+				texels[i] = 0xFFFFFFFF;
+			xsdk_texture_attach(&texture, texels);
+			xsdk_gpu_invalidate(texture.address, texture.size_bytes);
+		}
+	}
+	return texture;
+}
+
+// A small texture of one colour, for a picture that was only cleared; false for a colour 8 bits don't hold.
+bool solid(const float value[4], XsdkTexture &texture)
+{
+	static std::unordered_map<uint32_t, XsdkTexture> made;
+	uint32_t argb = 0;
+	for (uint32_t i = 0; i < 4; i++) {
+		if (!(value[i] >= 0 && value[i] <= 1))
+			return false;
+		argb |= (uint32_t)(value[i] * 255 + 0.5f) << (i == 3 ? 24 : 16 - 8 * i);
+	}
+	const auto found = made.find(argb);
+	if (found != made.end()) {
+		texture = found->second;
+		return true;
+	}
+	if (made.size() >= SOLIDS_MOST)
+		return false;
+	xsdk_texture_init(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, STAND_IN_SIZE, 1, true);
+	volatile uint32_t *const texels = xsdk_gpu_alloc(texture.size_bytes);
+	if (!texels)
+		return false;
+	for (uint32_t i = 0; i < texture.size_bytes / 4; i++)
+		texels[i] = argb;
+	xsdk_texture_attach(&texture, texels);
+	xsdk_gpu_invalidate(texture.address, texture.size_bytes);
+	made.emplace(argb, texture);
+	return true;
+}
+
+bool make(const LatteTextureInfo &info, Cached &cached)
+{
+	const uint8_t *guest = (const uint8_t *)mem::ptr(0);
+	if (streamed(info.address)) {
+		// Its smaller levels come right after the first in the file. A level is made of whole tiles of 32 rows, and all the
+		// smaller ones take no more than the first.
+		LatteTextureInfo whole = info;
+		whole.height = (info.height + TILE_ROWS * BLOCK_SIDE - 1) & ~(TILE_ROWS * BLOCK_SIDE - 1);
+		const uint32_t bytes = base_bytes(whole) * 2 + STREAMED_ALIGNMENT;
+		const uint32_t read = streamed_read(STREAMED_TEXTURE, info.address, bytes);
+		if (!read)
+			return false;
+		guest = (const uint8_t *)(uintptr_t)(read - info.address);
+	}
+	cached.retry = 0;
+	NTSTATUS status = latte_texture_create(info, guest, cached.texture);
+	if (status == STATUS_NO_MEMORY) {
+		free_unused(GPU_UPLOAD_FRAMES + 1);
+		status = latte_texture_create(info, guest, cached.texture);
+	}
+	if (NT_SUCCESS(status))
+		return true;
+	if (status == STATUS_NO_MEMORY)
+		cached.retry = gpu_upload_frame() + FRAMES_TO_RETRY;
+	static uint32_t logged;
+	if (logged++ < 30)
+		LOG("[x360] texture %08X can't be made (0x%08X): %ux%ux%u, format %X, dimension %u, tiling %u", info.address,
+			(unsigned)status, info.width, info.height, info.slices, info.format, info.dimension, info.tile_mode);
+	return false;
+}
+
+}
+
+XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
+{
+	const uint64_t frame = gpu_upload_frame();
+	Known &known = g_known[(words[2] * 2654435761u ^ words[4] * 0x9E3779B1u) >> (32 - KNOWN_BITS)];
+	if (known.changes == changes() && known.dimension == dimension && !memcmp(known.words, words, sizeof known.words) &&
+		(known.fixed || (known.frame == frame && !written(*known.cached)))) {
+		known.cached->used = frame;
+		return known.texture;
+	}
+	LatteTextureInfo info;
+	if (!latte_texture_info(words, info))
+		return stand_in(dimension);
+	RenderSurface *const surface = targets_find(info.address);
+	if (surface) {
+		targets_copy_read(surface);
+		if (dimension == LATTE_TEXTURE_2D && (surface->stored || surface->cleared || surface->dirty)) {
+			XsdkTexture texture;
+			if (surface->cleared && !surface->depth && solid(surface->clear, texture)) {
+				set_channels(info.selects, texture);
+				return texture;
+			}
+			targets_store(surface);
+			texture = surface->texture;
+			set_channels(info.selects, texture);
+			return texture;
+		}
+	}
+	// One copy serves every order of its channels.
+	uint32_t selects[4];
+	const bool blocks = compressed(info);
+	if (blocks) {
+		memcpy(selects, info.selects, sizeof selects);
+		for (uint32_t i = 0; i < 4; i++)
+			info.selects[i] = i;
+	}
+	const auto result = [&](Cached &cached) {
+		if (!cached.made)
+			return stand_in(dimension);
+		XsdkTexture texture = cached.texture;
+		if (blocks)
+			set_channels(selects, texture);
+		// A buffer here may be drawn to next.
+		if (surface)
+			return texture;
+		memcpy(known.words, words, sizeof known.words);
+		known.dimension = dimension;
+		known.changes = changes();
+		known.frame = frame;
+		known.cached = &cached;
+		known.texture = texture;
+		known.fixed = cached.taken || streamed(info.address);
+		return texture;
+	};
+	auto old = g_textures.find(info);
+	if (old != g_textures.end() && old->second.taken) {
+		if (guest_memory_taken(info.address, old->second.bytes)) {
+			old->second.used = gpu_upload_frame();
+			return result(old->second);
+		}
+		// Its block was freed, and something else is there now.
+		g_retired.emplace_back(old->second.texture, gpu_upload_frame());
+		g_textures.erase(old);
+		g_changes++;
+	}
+	if (!guest_memory_has(info.address, base_bytes(info)) || (info.mip_address && !guest_memory_has(info.mip_address, 1))) {
+		static uint32_t logged;
+		if (logged++ < 30)
+			LOG("[x360] texture %08X (mips %08X) has no memory: %ux%u, format %X, tiling %u", info.address, info.mip_address, info.width, info.height,
+				info.format, info.tile_mode);
+		return stand_in(dimension);
+	}
+	const auto [found, fresh] = g_textures.try_emplace(info);
+	Cached &cached = found->second;
+	if (fresh) {
+		cached = {};
+		cached.address = info.address;
+		cached.bytes = base_bytes(info);
+		cached.contents = streamed(info.address) ? 0 : sample_contents(info, cached.bytes);
+		cached.made = make(info, cached);
+	} else if (!streamed(info.address) && written(cached)) {
+		const uint64_t contents = sample_contents(info, cached.bytes);
+		if (contents != cached.contents) {
+			if (cached.made)
+				g_retired.emplace_back(cached.texture, gpu_upload_frame());
+			g_changes++;
+			cached.contents = contents;
+			cached.frames = 0;
+			// So that making room for the new one doesn't free the old one twice.
+			cached.made = false;
+			cached.made = make(info, cached);
+		}
+	}
+	if (!cached.made && cached.retry && cached.retry <= frame)
+		cached.made = make(info, cached);
+	mark_seen(cached);
+	if (cached.used != gpu_upload_frame() && ++cached.frames > FRAMES_TO_TAKE)
+		take_source(info, cached);
+	cached.used = gpu_upload_frame();
+	return result(cached);
+}
+
+void texture_cache_trim(bool memory_short)
+{
+	static uint64_t swept;
+	const uint64_t frame = gpu_upload_frame();
+	free_retired();
+	if (swept + (memory_short ? FRAMES_UNUSED_SHORT : FRAMES_PER_SWEEP) > frame)
+		return;
+	swept = frame;
+	free_unused(memory_short ? FRAMES_UNUSED_SHORT : FRAMES_UNUSED);
+}
+
+void texture_cache_invalidate(uint32_t address, uint32_t bytes)
+{
+	const Written write = { address, (uint64_t)address + bytes };
+	if (g_writes.size() >= WRITES_MOST) {
+		g_writes.erase(g_writes.begin(), g_writes.begin() + WRITES_MOST / 2);
+		g_writes_gone += WRITES_MOST / 2;
+	}
+	g_writes.push_back(write);
+}
+
+uint64_t texture_cache_bytes()
+{
+	uint64_t bytes = 0;
+	for (const auto &[info, cached] : g_textures)
+		if (cached.made)
+			bytes += cached.texture.size_bytes;
+	return bytes;
+}
+
+void texture_cache_log_use()
+{
+	uint32_t gpu = 0, kinds[4] = {}, counts[4] = {};
+	for (const auto &[info, cached] : g_textures) {
+		if (!cached.made)
+			continue;
+		gpu += cached.texture.size_bytes;
+		const uint32_t kind = cached.taken ? 0 : !compressed(info) || info.tile_mode < TILED_FIRST ? 1
+			: cached.bytes < TAKEN_LEAST_BYTES												 ? 2
+																							 : 3;
+		kinds[kind] += cached.bytes;
+		counts[kind]++;
+	}
+	LOG("[x360] textures: %u KB for the GPU; the game's own copies: %u let go (%u KB), %u not compressed (%u KB), %u small (%u KB), "
+		"%u drawn too little (%u KB)", gpu >> 10, counts[0], kinds[0] >> 10, counts[1], kinds[1] >> 10, counts[2], kinds[2] >> 10,
+		counts[3], kinds[3] >> 10);
+}

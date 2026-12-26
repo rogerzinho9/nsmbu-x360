@@ -1,0 +1,60 @@
+// The game's textures: described by Latte's texture registers, untiled from guest memory, and put in Xenos's form.
+#ifndef X360_LATTE_TEXTURE_H
+#define X360_LATTE_TEXTURE_H
+
+#include <cstdint>
+#include <vector>
+
+#include "xsdk/texture.h"
+
+struct LatteTextureInfo {
+	uint32_t address, mip_address;
+	// slices: a 3D texture's or an array's, 6 for a cube.
+	uint32_t width, height, slices;
+	// Texels or blocks from one row to the next of the base level.
+	uint32_t pitch;
+	uint32_t levels;
+	// GX2's surface format, dimension and tile mode, and the address bits that pick a macro tile's pipe and bank.
+	uint32_t format, dimension, tile_mode, swizzle;
+	// Latte's channel selects: 0 to 3 for red to alpha, 4 for 0, 5 for 1.
+	uint32_t selects[4];
+
+	bool operator==(const LatteTextureInfo &) const = default;
+};
+
+struct LatteTextureFormat {
+	uint32_t xsdk_format;
+	uint32_t block_bytes;
+	// Guest texels are little-endian numbers this many bytes long; the 360 takes them big-endian.
+	uint32_t unit_bytes;
+	bool blocks;
+	// Latte has red in the low bits where Xenos's format has blue.
+	bool red_blue_swapped;
+	uint32_t sign;
+	// Latte's floats are of 32 bits, and are made the 16 that Xenos has for four channels.
+	bool halved;
+};
+
+// info.dimension's values.
+enum { LATTE_DIMENSION_2D = 1, LATTE_DIMENSION_3D = 2, LATTE_DIMENSION_CUBE = 3, LATTE_DIMENSION_ARRAY = 5 };
+
+// words are a texture's seven registers. False for an empty slot.
+bool latte_texture_info(const uint32_t words[7], LatteTextureInfo &info);
+// False for a format the 360 lacks, or that isn't done here.
+bool latte_texture_format(uint32_t gx2_format, LatteTextureFormat &format);
+// Rows of one slice of a level, tightly packed, its units big-endian. guest_base is where guest address 0 is.
+bool latte_texture_decode(const LatteTextureInfo &info, uint32_t level, uint32_t slice, const uint8_t *guest_base,
+	std::vector<uint8_t> &rows);
+// Decodes every level into a new texture. An array becomes a 3D texture, as the shaders sample it; both get the base
+// level only, all that Xenos's 3D textures have here. STATUS_NOT_SUPPORTED for what isn't done.
+NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest_base, XsdkTexture &texture);
+
+// A GX2Surface's fields; tile_mode is GX2's here.
+struct LatteSurface {
+	uint32_t dimension, width, height, slices, format, address, tile_mode, swizzle;
+};
+// Copies the first slice of the base level from one place in guest memory to another, each tiled in its own way: how the
+// game hands over what its CPU made. False for formats that don't hold the same.
+bool latte_surface_copy(const LatteSurface &from, const LatteSurface &to, uint8_t *guest_base);
+
+#endif

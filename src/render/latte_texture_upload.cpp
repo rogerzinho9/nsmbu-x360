@@ -1,0 +1,97 @@
+#include <bit>
+
+#include "latte_texture.h"
+#include "xsdk/gpu.h"
+
+namespace {
+
+void set_channels(const LatteTextureInfo &info, const LatteTextureFormat &format, XsdkTexture &texture)
+{
+	static const uint32_t channels[8] = { XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN, XSDK_CHANNEL_BLUE, XSDK_CHANNEL_ALPHA,
+		XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ONE, XSDK_CHANNEL_ZERO, XSDK_CHANNEL_ZERO };
+	uint32_t swizzle[4];
+	for (uint32_t i = 0; i < 4; i++) {
+		uint32_t select = info.selects[i];
+		if (format.red_blue_swapped && (select == 0 || select == 2))
+			select = 2 - select;
+		swizzle[i] = channels[select];
+	}
+	xsdk_texture_swizzle(&texture, swizzle);
+	// sRGB's alpha is linear.
+	const uint32_t alpha = format.sign == XSDK_SIGN_GAMMA ? (uint32_t)XSDK_SIGN_UNSIGNED : format.sign;
+	const uint32_t signs[4] = { format.sign, format.sign, format.sign, alpha };
+	xsdk_texture_signs(&texture, signs);
+}
+
+uint32_t half(uint32_t bits)
+{
+	const uint32_t sign = bits >> 16 & 0x8000;
+	const int32_t exponent = (int32_t)(bits >> 23 & 0xFF) - 112;
+	const uint32_t mantissa = bits & 0x7FFFFF;
+	if (exponent >= 31)
+		return sign | 0x7BFF;
+	if (exponent <= 0)
+		return exponent < -10 ? sign : sign | (mantissa | 0x800000) >> (14 - exponent);
+	return sign | (uint32_t)exponent << 10 | mantissa >> 13;
+}
+
+// Rows of big-endian floats, in place.
+void halve(std::vector<uint8_t> &rows)
+{
+	for (size_t i = 0; i + 4 <= rows.size(); i += 4) {
+		const uint32_t value =
+			half((uint32_t)rows[i] << 24 | (uint32_t)rows[i + 1] << 16 | (uint32_t)rows[i + 2] << 8 | rows[i + 3]);
+		rows[i / 2] = (uint8_t)(value >> 8);
+		rows[i / 2 + 1] = (uint8_t)value;
+	}
+}
+
+}
+
+NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest_base, XsdkTexture &texture)
+{
+	LatteTextureFormat format;
+	const bool cube = info.dimension == LATTE_DIMENSION_CUBE;
+	const bool deep = info.dimension == LATTE_DIMENSION_3D || info.dimension == LATTE_DIMENSION_ARRAY;
+	if ((info.dimension != LATTE_DIMENSION_2D && !cube && !deep) || !latte_texture_format(info.format, format))
+		return STATUS_NOT_SUPPORTED;
+	const uint32_t slices = cube ? (uint32_t)XSDK_CUBE_FACES : deep ? info.slices : 1;
+	// Latte may name more levels than there are down to 1 by 1.
+	const uint32_t most = std::bit_width(info.width > info.height ? info.width : info.height);
+	const uint32_t levels = !info.mip_address || deep ? 1 : info.levels < most ? info.levels : most;
+	NTSTATUS status;
+	if (cube)
+		status = xsdk_texture_init_cube(&texture, format.xsdk_format, info.width, levels);
+	else if (deep)
+		status = xsdk_texture_init_3d(&texture, format.xsdk_format, info.width, info.height, slices);
+	else
+		status = xsdk_texture_init(&texture, format.xsdk_format, info.width, info.height, levels, true);
+	if (!NT_SUCCESS(status))
+		return status;
+	volatile uint32_t *const texels = xsdk_gpu_alloc(texture.size_bytes);
+	if (!texels)
+		return STATUS_NO_MEMORY;
+	xsdk_texture_attach(&texture, texels);
+	std::vector<uint8_t> rows;
+	for (uint32_t level = 0; level < levels; level++) {
+		uint32_t width = info.width >> level ? info.width >> level : 1;
+		uint32_t height = info.height >> level ? info.height >> level : 1;
+		if (format.blocks) {
+			width = (width + 3) / 4;
+			height = (height + 3) / 4;
+		}
+		for (uint32_t slice = 0; slice < slices; slice++) {
+			if (!latte_texture_decode(info, level, slice, guest_base, rows)) {
+				xsdk_texture_free(&texture);
+				return STATUS_NOT_SUPPORTED;
+			}
+			if (format.halved)
+				halve(rows);
+			xsdk_texture_upload_slice_rows(&texture, level, slice, 0, height, rows.data(),
+				width * (format.halved ? format.block_bytes / 2 : format.block_bytes));
+		}
+	}
+	set_channels(info, format, texture);
+	xsdk_gpu_invalidate(texture.address, texture.size_bytes);
+	return status;
+}

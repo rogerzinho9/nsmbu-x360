@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Makes the game reserve less memory than on the Wii U, which gives it 1 GB, and use it by the page; decompile.py runs it.
+
+usage: tools/memory_patches.py FOLDER        FOLDER: recomp.py's output (code_*.c). Running it again changes nothing.
+
+The game takes all of MEM2 in one heap and gives fixed parts of it away at boot. Each patch changes the constant one
+instruction loads. A cache that turns out too small shows as a null pointer in the world map, not at boot.
+"""
+import pathlib
+import re
+import sys
+
+MB = 1 << 20
+# The instruction's address: the constant the game has, the one it gets.
+PATCHES = {
+    # CourseSelectCacheMgr, the world map's cache, whole, then its heaps A and B; what is left, 32 MB, is its actors'. A and B
+    # hold the worlds, 134 MB there and 12 MB without what stays in a file (src/world_cache.h).
+    0x021AF3AC: (180 * MB, 64 * MB),
+    0x021AF404: (112 * MB, 20 * MB),
+    0x021AF414: (52 * MB, 12 * MB),
+    # SoundHeap, large enough on the Wii U for the whole sound archive, 232 MB, then the archive player's part of it:
+    # sounds are loaded as they are needed and one that doesn't fit isn't played.
+    0x02027468: (0x0F010000, 12 * MB + 0x10000),
+    0x02027554: (240 * MB, 12 * MB),
+    # CommentMgr, for players' Miiverse comments, a service that is gone: eleven heaps for the models of the characters
+    # who wrote them (the constant is 16 KB more than the size), one more (4 KB less), and the room to receive them in.
+    0x0297A6F4: (0x130000, 0x10000),
+    0x0297A764: (0xE0000, 0xB000),
+    0x0297A7C8: (4 * MB, 64 << 10),
+    # DynamicTextureAllocator's part of MEM2 (the rest of it is MEM1): some of a course's 1280x720 effect textures, 3.5 MB
+    # each. Its other use, saving MEM1 while the HOME menu is up, is one this port doesn't have. The room, then its size.
+    0x02983D04: (32 * MB, 8 * MB),
+    0x02983D1C: (32 * MB, 8 * MB),
+}
+
+# Constants earlier versions of this file put there.
+# ActorUnitHeap's 512 parts of 128 KB, one for each actor, were once 112: too few for the world map.
+RESTORED = {0x020095E8: (112, 512)}
+EARLIER = {0x021AF3AC: (44 * MB, 80 * MB, 96 * MB), 0x021AF404: (24 * MB, 32 * MB), 0x021AF414: (32 * MB,)}
+
+# What sead's heaps now do: memory is given to a block's pages as it is handed out (src/guest_memory.c). The address of an
+# instruction: what runs before it, in terms of the registers there. A block of an ExpHeap starts with 16 bytes: the
+# links of its list, its size at 8 and, at 12, how far past them its bytes start.
+BLOCK, COMMIT, RELEASE = "guest_heap_block(c, %s);", "guest_heap_commit(%s);", "guest_heap_release(%s);"
+SPARSE = "guest_heap_sparse(c, %d);"
+# Calls that ask a heap for a block whose pages get memory later, if at all: the new heap in ExpHeap's, FrameHeap's and
+# UnitHeap's create; all that is free, taken and given back only to have the heap around it shrink, twice; the pool of GX2's
+# command buffers and DynamicTextureAllocator's, which are only addresses here; and the vertices of the twelve kinds of
+# layers a course's tiles are drawn in, 45 MB in the title's alone.
+SPARSE_CALLS = [0x029B7ABC, 0x029B948C, 0x029BAB74, 0x02983588, 0x02984A54, 0x029AF75C, 0x02983D10, 0x024EF4D0, 0x024EF550,
+    0x024EF5D0, 0x024EF650, 0x024EF6D0, 0x024EF750, 0x024EF7D8, 0x024EF85C, 0x024EF8E4, 0x024EF970, 0x024EF9F8, 0x024EFA80]
+HOOKS = {
+    # ExpHeap: a block from the start of a free one, the same aligned, from its end, and the same aligned. What is left
+    # of the free one may be too small to be a block; then it is all taken.
+    0x029B8174: BLOCK % "r31, r9, r30",
+    0x029B8318: BLOCK % "r31, 16u + r9, r28",
+    0x029B84E8: BLOCK % "r31, 16u, r29",
+    0x029B8538: BLOCK % "r30, 16u + ld32(r30 + 12u), ld32(r30 + 8u)",
+    0x029B86F8: BLOCK % "r31, 16u, r11",
+    0x029B8744: BLOCK % "r30, 16u + ld32(r30 + 12u), r8",
+    0x029B8B94: RELEASE % "r31 + 16u, r9",
+    # Shrinking a block from its start, by little and by enough to leave a block, and from its end.
+    0x029B8CD4: COMMIT % "r7 + 12u, 4u",
+    0x029B8D18: COMMIT % "r24, 16u" + " " + RELEASE % "r31 + 16u, r25 - 16u",
+    0x029B8EB4: COMMIT % "r4, 16u" + " " + RELEASE % "r4 + 16u, r7 - 16u",
+    # The one free block of an empty heap, whose space grows up or down.
+    0x029B7970: COMMIT % "r4, 16u" + " " + RELEASE % "r4 + 16u, ld32(r31 + 28u) - 0xC4u",
+    0x029B79AC: COMMIT % "r4, 16u" + " " + RELEASE % "r4 + 16u, ld32(r31 + 28u) - 0xC4u",
+    # Any heap's object.
+    0x029B9F94: COMMIT % "r31, 0xC4u",
+    # FrameHeap: from its start, from its end, and freeing everything.
+    0x029B9998: BLOCK % "r31, 0u, r27",
+    0x029B9A44: BLOCK % "r31, 0u, r27",
+    0x029B9AE0: RELEASE % "ld32(r31 + 0x90u), r3 - ld32(r31 + 0x90u)",
+    # UnitHeap: the list of its units, which goes through them, then a unit taken and given back.
+    0x029BA9AC: COMMIT % "r6 + r7, 4u",
+    0x029BA9C8: COMMIT % "r10 + r12, 4u",
+    0x029BAE84: BLOCK % "r31, 0u, ld32(r29 + 0x90u)",
+    0x029BAF28: RELEASE % "r31 + 4u, ld32(r30 + 0x90u) - 4u",
+    # A quad put among a layer's.
+    0x024F0ECC: COMMIT % "r11 + r24, 0x88u",
+    # A layer as it is made: every quad there is room for set to 0, which gave memory to all of it (on the console alone; the
+    # emulator lets writes without memory pass). The game copies a whole quad there before it draws it.
+    0x024EFB00: "guest_heap_zero(ld32(r30 + 0x3B4u), r10 * 0x88u); goto L_024EFBF8;",
+    # The world map's cache, loading its next entry at boot; and an archive looked up by its name.
+    0x021AF508: "if (world_cache_skips(r30)) goto L_021AF6AC;",
+    0x02982B60: "world_cache_want(c, r3, r4);",
+    # An archive just unpacked, about to be flushed from the CPU's cache.
+    0x029816A0: "world_cache_unpacked(r3, r4);",
+    # The six buffers agl's renderer records its commands in, 4 MB each: the title uses 0.3 of all of them.
+    0x02A0DAE4: "if (r28 > 0x100000u) r28 = 0x100000u;",
+}
+for call in SPARSE_CALLS:
+    HOOKS[call], HOOKS[call + 4] = SPARSE % 1, SPARSE % 0
+HOOK_MARK = "/* tools/memory_patches.py */"
+DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "world_cache.h"))
+
+
+def add_hooks(text, left):
+    text = "".join(line for line in text.splitlines(True) if HOOK_MARK not in line)
+    added = False
+    for address, code in HOOKS.items():
+        at = text.find("/* %08X: " % address)
+        if at < 0:
+            continue
+        start = text.rfind("\n", 0, at) + 1
+        text = text[:start] + "    " + code + " " + HOOK_MARK + "\n" + text[start:]
+        left.discard(address)
+        added = True
+    if added:
+        at = text.index("\nvoid ") + 1
+        text = text[:at] + DECLARATIONS + text[at:]
+    return text
+
+
+def process_folder(folder):
+    patches = {**PATCHES, **RESTORED}
+    left, hooks_left = dict(patches), set(HOOKS)
+    for path in sorted(folder.glob("code_*.c")):
+        text = new = path.read_text()
+        for address, (old, value) in patches.items():
+            line = re.compile(r"= 0u \+ 0x([0-9A-F]{8})u;( /\* %08X:)" % address)
+            found = line.search(new)
+            if not found:
+                continue
+            if int(found[1], 16) not in (old, value, *EARLIER.get(address, ())):
+                sys.exit("memory_patches: %08X loads %s, not %08X: another version of the game?" % (address, found[1], old))
+            new = line.sub(lambda m: "= 0u + 0x%08Xu;%s" % (value, m[2]), new)
+            del left[address]
+        new = add_hooks(new, hooks_left)
+        if new != text:
+            path.write_text(new)
+    if left:
+        sys.exit("memory_patches: no instruction at " + ", ".join("%08X" % a for a in left))
+    if hooks_left:
+        sys.exit("memory_patches: no instruction at " + ", ".join("%08X" % a for a in sorted(hooks_left)))
+    print("memory_patches: %d constants, %d calls from the heaps" % (len(PATCHES), len(HOOKS)))
+
+
+if __name__ == "__main__":
+    process_folder(pathlib.Path(sys.argv[1]))

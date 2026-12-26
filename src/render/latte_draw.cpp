@@ -1,0 +1,802 @@
+#include "latte_draw.h"
+#include "debug_panel.h"
+
+#include <algorithm>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+#include "core/runtime.h"
+#include "gpu_upload.h"
+#include "latte_state.h"
+#include "render_targets.h"
+#include "streamed_data.h"
+#include "shader_cache.h"
+#include "texture_cache.h"
+#include "vertex_stream.h"
+
+namespace {
+
+enum : uint32_t {
+	PA_SC_GENERIC_SCISSOR_TL = 0xA090,
+	PA_SC_GENERIC_SCISSOR_BR = 0xA091,
+	CB_TARGET_MASK = 0xA08E,
+	CB_BLEND_RED = 0xA105,
+	SX_ALPHA_REF = 0xA10E,
+	SX_ALPHA_TEST_CONTROL = 0xA104,
+	ALPHA_TEST_ON = 1 << 3,
+	DB_DEPTH_CONTROL = 0xA200,
+	PA_CL_CLIP_CNTL = 0xA204,
+	SQ_PGM_START_PS = 0xA210,
+	SQ_PGM_START_VS = 0xA216,
+	CB_BLEND0_CONTROL = 0xA1E0,
+	CB_COLOR_CONTROL = 0xA202,
+	VGT_MULTI_PRIM_IB_RESET_INDX = 0xA103,
+	VGT_MULTI_PRIM_IB_RESET_EN = 0xA2A5,
+	ALU_CONSTANTS_PS = 0xC000,
+	ALU_CONSTANTS_VS = 0xC400,
+	TEXTURE_WORDS_PS = 0xE000,
+	TEXTURE_WORDS_VS = 0xE460,
+	UNIFORM_BLOCKS_PS = 0xE250,
+	UNIFORM_BLOCKS_VS = 0xE7E0,
+	SAMPLERS = 0xF000,
+	VERTEX_SAMPLER = 18,
+	WORDS_PER_RESOURCE = 7,
+	WORDS_PER_SAMPLER = 3,
+	RASTER_OFF = 1 << 22,
+	CLIP_Z_FROM_0 = 1 << 19,
+	SCISSOR_MASK = 0x7FFF,
+	// The most indices a draw packet takes, less what doesn't make whole lines, triangles or quads.
+	INDICES_MOST = 65532,
+	FETCH_LOOPS_VERTEX = 0,
+	STAGE_LOOPS = 16,
+	CONSTANTS = 256,
+	VERTICES_MOST = 1 << 20,
+	// Where the CPU sees physical memory.
+	PHYSICAL_VIEW = 0xA0000000,
+};
+
+enum : uint32_t {
+	GX2_POINTS = 1,
+	GX2_LINES = 2,
+	GX2_LINE_STRIP = 3,
+	GX2_TRIANGLES = 4,
+	GX2_TRIANGLE_FAN = 5,
+	GX2_TRIANGLE_STRIP = 6,
+	GX2_LINE_LOOP = 0x12,
+	GX2_QUADS = 0x13,
+	GX2_QUAD_STRIP = 0x14,
+	INDEX_U16_LE = 0,
+	INDEX_U32_LE = 1,
+	INDEX_U16 = 4,
+	INDEX_U32 = 9,
+};
+
+DrawTotals g_totals;
+bool g_trace;
+
+struct Indices {
+	// Empty for a draw of the vertices as they come.
+	std::vector<uint32_t> values;
+	uint32_t xenos_primitive;
+	// The vertices drawn, before the base vertex is added.
+	uint32_t first, count;
+	// How many there are, and where the GPU has them if they are kept there.
+	uint32_t total, address;
+};
+
+uint32_t read_index(uint32_t address, uint32_t type, uint32_t i)
+{
+	if (!address)
+		return i;
+	switch (type) {
+	case INDEX_U16_LE: return __builtin_bswap16(ld16(address + i * 2));
+	case INDEX_U32_LE: return __builtin_bswap32(ld32(address + i * 4));
+	case INDEX_U16: return ld16(address + i * 2);
+	default: return ld32(address + i * 4);
+	}
+}
+
+// Lists and unbroken strips stay as they are; Xenos draws the rest here as lists of lines or triangles.
+bool make_indices(const uint32_t *registers, uint32_t primitive, uint32_t count, uint32_t type, uint32_t address,
+	Indices &indices)
+{
+	std::vector<uint32_t> &out = indices.values;
+	out.clear();
+	const auto at = [&](uint32_t i) { return read_index(address, type, i); };
+	const bool strip = primitive == GX2_LINE_STRIP || primitive == GX2_TRIANGLE_STRIP;
+	const bool restarts = address && strip && (registers[VGT_MULTI_PRIM_IB_RESET_EN] & 1);
+	const uint32_t restart = registers[VGT_MULTI_PRIM_IB_RESET_INDX];
+	const bool as_lists = strip && (restarts || count > INDICES_MOST);
+	indices.xenos_primitive = XSDK_PRIMITIVE_TRIANGLE_LIST;
+	switch (primitive) {
+	case GX2_POINTS:
+	case GX2_LINES:
+	case GX2_TRIANGLES:
+	case GX2_LINE_STRIP:
+	case GX2_TRIANGLE_STRIP:
+		if (!as_lists) {
+			indices.xenos_primitive = primitive == GX2_POINTS ? XSDK_PRIMITIVE_POINT_LIST
+				: primitive == GX2_LINES                      ? XSDK_PRIMITIVE_LINE_LIST
+				: primitive == GX2_LINE_STRIP                 ? XSDK_PRIMITIVE_LINE_STRIP
+				: primitive == GX2_TRIANGLE_STRIP             ? XSDK_PRIMITIVE_TRIANGLE_STRIP
+															  : XSDK_PRIMITIVE_TRIANGLE_LIST;
+			if (address || count > INDICES_MOST)
+				for (uint32_t i = 0; i < count; i++)
+					out.push_back(at(i));
+			break;
+		}
+		for (uint32_t start = 0; start < count;) {
+			uint32_t end = start;
+			while (end < count && !(restarts && at(end) == restart))
+				end++;
+			if (primitive == GX2_LINE_STRIP) {
+				indices.xenos_primitive = XSDK_PRIMITIVE_LINE_LIST;
+				for (uint32_t i = start; i + 1 < end; i++)
+					out.insert(out.end(), { at(i), at(i + 1) });
+			} else {
+				for (uint32_t i = start; i + 2 < end; i++) {
+					const uint32_t odd = (i - start) & 1;
+					out.insert(out.end(), { at(i + odd), at(i + 1 - odd), at(i + 2) });
+				}
+			}
+			start = end + 1;
+		}
+		break;
+	case GX2_TRIANGLE_FAN:
+		for (uint32_t i = 1; i + 1 < count; i++)
+			out.insert(out.end(), { at(0), at(i), at(i + 1) });
+		break;
+	case GX2_QUADS:
+		for (uint32_t i = 0; i + 3 < count; i += 4)
+			out.insert(out.end(), { at(i), at(i + 1), at(i + 2), at(i), at(i + 2), at(i + 3) });
+		break;
+	case GX2_QUAD_STRIP:
+		for (uint32_t i = 0; i + 3 < count; i += 2)
+			out.insert(out.end(), { at(i), at(i + 1), at(i + 2), at(i + 1), at(i + 3), at(i + 2) });
+		break;
+	case GX2_LINE_LOOP:
+		indices.xenos_primitive = XSDK_PRIMITIVE_LINE_LIST;
+		for (uint32_t i = 0; i < count; i++)
+			out.insert(out.end(), { at(i), at((i + 1) % count) });
+		break;
+	default:
+		return false;
+	}
+	indices.first = 0;
+	indices.count = count;
+	if (!out.empty()) {
+		const auto [low, high] = std::minmax_element(out.begin(), out.end());
+		indices.first = *low;
+		indices.count = *high - *low + 1;
+	} else if (primitive != GX2_POINTS && primitive != GX2_LINES && primitive != GX2_TRIANGLES &&
+		(as_lists || !strip)) {
+		indices.count = 0;
+	}
+	return true;
+}
+
+// Indices the GPU has already, of draws that repeat.
+struct KeptIndices {
+	Indices indices;
+	KeptPlace place;
+	uint64_t contents, sampled, checked;
+	uint32_t same;
+	bool made;
+};
+
+enum : uint32_t {
+	SAME_TIMES = 2,
+	FRAMES_PER_CHECK = 16,
+	KEPT_INDICES_MOST = 4096,
+};
+
+uint32_t write_indices(const Indices &indices, bool wide, const GpuUpload &memory);
+
+// make_indices, through what was made before.
+bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count, uint32_t type, uint32_t address,
+	Indices &indices)
+{
+	static std::unordered_map<uint64_t, KeptIndices> table;
+	indices.address = 0;
+	if (!address) {
+		const bool made = make_indices(registers, primitive, count, type, address, indices);
+		indices.total = (uint32_t)indices.values.size();
+		return made;
+	}
+	if (table.size() > KEPT_INDICES_MOST)
+		table.clear();
+	const uint32_t bytes = count * (type == INDEX_U32 || type == INDEX_U32_LE ? 4 : 2);
+	uint64_t key = (uint64_t)address << 32 | count;
+	key = key * 0x9E3779B97F4A7C15ull ^ (uint64_t)registers[VGT_MULTI_PRIM_IB_RESET_INDX] << 16 ^ primitive << 8 ^ type << 4 ^
+		(registers[VGT_MULTI_PRIM_IB_RESET_EN] & 1);
+	KeptIndices &kept = table[key];
+	const uint64_t frame = gpu_upload_frame();
+	const bool fixed = streamed(address);
+	if (kept.made) {
+		const bool check = kept.checked + FRAMES_PER_CHECK <= frame;
+		if (kept_there(kept.place) &&
+			(fixed ||
+				(kept_hash(address, bytes, false) == kept.sampled &&
+					(!check || kept_hash(address, bytes, true) == kept.contents)))) {
+			if (check)
+				kept.checked = frame;
+			indices.values.clear();
+			indices.xenos_primitive = kept.indices.xenos_primitive;
+			indices.first = kept.indices.first;
+			indices.count = kept.indices.count;
+			indices.total = kept.indices.total;
+			indices.address = kept.indices.address;
+			return true;
+		}
+		kept.made = false;
+		kept.same = 0;
+	}
+	const uint32_t from = fixed ? streamed_read(STREAMED_INDICES, address, bytes) : address;
+	if (!from || !make_indices(registers, primitive, count, type, from, indices))
+		return false;
+	indices.total = (uint32_t)indices.values.size();
+	const uint64_t contents = fixed ? 0 : kept_hash(address, bytes, true);
+	kept.same = kept.contents == contents ? kept.same + 1 : 0;
+	kept.contents = contents;
+	if ((!fixed && kept.same < SAME_TIMES) || !indices.total)
+		return true;
+	const bool wide = indices.count > 65536;
+	const GpuUpload memory = kept_take(indices.total * (wide ? 4 : 2) + 2, kept.place);
+	if (!memory.words)
+		return true;
+	indices.address = write_indices(indices, wide, memory);
+	kept.indices.xenos_primitive = indices.xenos_primitive;
+	kept.indices.first = indices.first;
+	kept.indices.count = indices.count;
+	kept.indices.total = indices.total;
+	kept.indices.address = indices.address;
+	kept.sampled = fixed ? 0 : kept_hash(address, bytes, false);
+	// Spread, so they aren't all compared in one frame.
+	kept.checked = frame - key % FRAMES_PER_CHECK;
+	kept.made = true;
+	return true;
+}
+
+using Word [[gnu::may_alias]] = uint32_t;
+
+// As the shader takes a constant: an integer it works on is held as the float of its value.
+float constant_value(uint32_t bits, bool integers)
+{
+	const uint32_t exponent = bits >> 23 & 0xFF;
+	if (integers && (bits & 0x7FFFFF) && (exponent == 0 || exponent == 0xFF))
+		return (float)(int32_t)bits;
+	float value;
+	memcpy(&value, &bits, 4);
+	return value;
+}
+
+void read_constants(const uint32_t *registers, const ShaderProgram &program, float (*values)[4])
+{
+	memset(values, 0, program.constants_end * sizeof values[0]);
+	const bool pixel = program.pixel;
+	const uint32_t blocks = pixel ? UNIFORM_BLOCKS_PS : UNIFORM_BLOCKS_VS;
+	const uint32_t textures = pixel ? TEXTURE_WORDS_PS : TEXTURE_WORDS_VS;
+	const bool integers = program.facts.integers;
+	for (const LatteConstantRange &range : program.facts.constants) {
+		float(*const output)[4] = &values[program.constants + range.slot];
+		switch (range.kind) {
+		case LATTE_CONSTANT_BLOCK: {
+			const uint32_t *const words = &registers[blocks + range.bank * WORDS_PER_RESOURCE];
+			const uint32_t vectors = words[0] ? (words[1] + 1) / 16 : 0;
+			if (!integers && range.index < vectors) {
+				// Moved as whole numbers: a value that changes registers through memory stalls the console's CPU.
+				const uint32_t count = std::min<uint32_t>(range.count, vectors - range.index) * 4;
+				const uint32_t *const from = (const uint32_t *)mem::ptr(words[0] + range.index * 16);
+				Word *const to = (Word *)output;
+				for (uint32_t i = 0; i < count; i++)
+					to[i] = __builtin_bswap32(from[i]);
+				break;
+			}
+			for (uint32_t i = 0; i < range.count && range.index + i < vectors; i++)
+				for (uint32_t k = 0; k < 4; k++)
+					// Uniform blocks are little-endian: the game swaps them for the Wii U's GPU.
+					output[i][k] =
+						constant_value(__builtin_bswap32(ld32(words[0] + (range.index + i) * 16 + k * 4)), integers);
+			break;
+		}
+		case LATTE_CONSTANT_REGISTER: {
+			const uint32_t *const words = &registers[(pixel ? ALU_CONSTANTS_PS : ALU_CONSTANTS_VS) + range.index * 4];
+			if (!integers) {
+				memcpy(output, words, range.count * 16u);
+				break;
+			}
+			for (uint32_t i = 0; i < range.count * 4u; i++)
+				output[i / 4][i % 4] = constant_value(words[i], integers);
+			break;
+		}
+		case LATTE_CONSTANT_TEXTURE_SIZE:
+		case LATTE_CONSTANT_TEXTURE_SLICES: {
+			const uint32_t *const words = &registers[textures + range.index * WORDS_PER_RESOURCE];
+			const float width = (float)(((words[0] >> 19 & 0x1FFF) + 1)), height = (float)((words[1] & 0x1FFF) + 1);
+			const float slices = (float)((words[1] >> 13 & 0x1FFF) + 1), levels = (float)((words[5] >> 0 & 0xF) + 1);
+			const float size[4] = { width, height, 1 / width, 1 / height }, depth[4] = { 1 / slices, levels, slices, 0 };
+			memcpy(output[0], range.kind == LATTE_CONSTANT_TEXTURE_SIZE ? size : depth, sizeof size);
+			break;
+		}
+		case LATTE_CONSTANT_BIT_FIELDS:
+			for (uint32_t i = 0; i < range.count * 4u && range.index * 4u + i < program.facts.bit_fields.size(); i++) {
+				const LatteBitField &field = program.facts.bit_fields[range.index * 4u + i];
+				uint32_t bits = 0;
+				if (field.kind == LATTE_CONSTANT_REGISTER) {
+					bits = registers[(pixel ? ALU_CONSTANTS_PS : ALU_CONSTANTS_VS) + field.index * 4 + field.channel];
+				} else {
+					const uint32_t *const words = &registers[blocks + field.bank * WORDS_PER_RESOURCE];
+					if (words[0] && field.index < (words[1] + 1) / 16)
+						bits = __builtin_bswap32(ld32(words[0] + field.index * 16 + field.channel * 4));
+				}
+				output[i / 4][i % 4] = field.value(bits);
+			}
+			break;
+		case LATTE_CONSTANT_ALPHA_REFERENCE:
+			memcpy(&output[0][0], &registers[SX_ALPHA_REF], 4);
+			break;
+		case LATTE_CONSTANT_DEPTH_RANGE:
+			output[0][0] = registers[PA_CL_CLIP_CNTL] & CLIP_Z_FROM_0 ? 1.0f : 0.5f;
+			output[0][1] = 1.0f - output[0][0];
+			break;
+		}
+	}
+	for (const ShaderProgram::Literal &literal : program.literals)
+		memcpy(values[literal.place], literal.value, sizeof literal.value);
+	for (uint32_t unit = 0; unit < LATTE_TEXTURE_UNITS; unit++)
+		if (program.comparisons[unit] != NO_SLOT) {
+			// The weights of the reference being below, equal to and above the depth.
+			const uint32_t compare = registers[SAMPLERS + (unit + (pixel ? 0 : VERTEX_SAMPLER)) * WORDS_PER_SAMPLER] >> 26 & 7;
+			for (uint32_t i = 0; i < 3; i++)
+				values[program.comparisons[unit]][i] = (float)(compare >> i & 1);
+		}
+}
+
+void set_constants(const uint32_t *registers, const ShaderProgram &program)
+{
+	static float values[CONSTANTS][4];
+	if (!program.constants_end)
+		return;
+	const bool pixel = program.pixel;
+	read_constants(registers, program, values);
+	if (g_trace)
+		for (uint32_t i = 0; i < program.constants_end; i++)
+			if (values[i][0] || values[i][1] || values[i][2] || values[i][3])
+				LOG("[trace]   %cc%u %g %g %g %g", pixel ? 'p' : 'v', (unsigned)i, values[i][0], values[i][1], values[i][2],
+					values[i][3]);
+	(pixel ? xsdk_gpu_set_pixel_constants : xsdk_gpu_set_vertex_constants)(0, values[0], program.constants_end);
+	for (const uint32_t loop : program.loops) {
+		const uint32_t value = xsdk_gpu_loop_constant(255, 0, 1);
+		xsdk_gpu_set_loop_constants((pixel ? STAGE_LOOPS : 0) + loop % STAGE_LOOPS, &value, 1);
+	}
+}
+
+struct BoundTexture {
+	uint32_t slot;
+	XsdkTexture texture;
+	XsdkSamplerState sampler;
+};
+
+XsdkSamplerState make_sampler_state(const uint32_t *words, bool points)
+{
+	const auto field = [&](uint32_t word, uint32_t first, uint32_t bits) { return words[word] >> first & ((1u << bits) - 1); };
+	const auto linear = [&](uint32_t filter) { return !points && (filter & 1) ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT; };
+	XsdkSampler sampler = {};
+	sampler.address_u = field(0, 0, 3);
+	sampler.address_v = field(0, 3, 3);
+	sampler.address_w = field(0, 6, 3);
+	sampler.mag_filter = linear(field(0, 9, 3));
+	sampler.min_filter = linear(field(0, 12, 3));
+	const uint32_t mips = field(0, 17, 2);
+	sampler.mip_filter = mips == 2 ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
+	sampler.max_anisotropy = !points && field(0, 12, 3) >= 4 ? 1u << std::min<uint32_t>(field(0, 19, 3), 4) : 0;
+	sampler.border = field(0, 22, 2) == 2 ? XSDK_BORDER_WHITE : XSDK_BORDER_BLACK;
+	// Levels in 64ths; the bias signed.
+	sampler.min_level = std::min<uint32_t>(field(1, 0, 10) / 64, 15);
+	const uint32_t last = (field(1, 10, 10) + 63) / 64;
+	sampler.level_count = mips == 0 ? sampler.min_level + 1 : std::min<uint32_t>(last + 1, 16);
+	sampler.lod_bias = std::clamp((float)((int32_t)words[1] >> 20) / 64.0f, -16.0f, 15.9f);
+	XsdkSamplerState state;
+	xsdk_texture_sampler_state(&state, &sampler);
+	return state;
+}
+
+const XsdkSamplerState &sampler_state(const uint32_t *words, bool points)
+{
+	struct Known {
+		uint32_t words[2], points;
+		XsdkSamplerState state;
+	};
+	static Known all[64];
+	static bool used[64];
+	const uint32_t place = ((words[0] ^ words[1] * 31 ^ points) * 2654435761u) >> 26;
+	Known &known = all[place];
+	if (!used[place] || known.words[0] != words[0] || known.words[1] != words[1] || known.points != points) {
+		known = { { words[0], words[1] }, points, make_sampler_state(words, points) };
+		used[place] = true;
+	}
+	return known.state;
+}
+
+// Pixel shaders of passes over the whole screen, by their code.
+enum : uint64_t {
+	// Copies the picture so far, for what is drawn next to look through.
+	SCREEN_COPY = 0xC24D1A87E5ACCD7B,
+	// The far background's blur: the picture made smaller, and drawn back by depth.
+	BLUR_SHRINK = 0x0E81FA5CFC07C210,
+	BLUR_DRAW = 0x603DA3DB80F72561,
+	// Smoothed edges: the picture's brightness, and the picture made with it.
+	EDGES_LUMA = 0x5630594AA5C427CF,
+	EDGES_DRAW = 0x276838AC9B5D11BC,
+	// Empties places in the shadows' buffer. It has a texture no one sets: whatever the last draw had, the scene's depth
+	// as a rule, which would leave eDRAM for it.
+	SHADOW_EMPTY = 0x83FD7BB24D0EBF7D,
+};
+
+void find_textures(const uint32_t *registers, const ShaderProgram &program, std::vector<BoundTexture> &bound)
+{
+	const uint32_t textures = program.pixel ? TEXTURE_WORDS_PS : TEXTURE_WORDS_VS;
+	if (program.code_hash == SHADOW_EMPTY)
+		return;
+	for (uint32_t unit = 0; unit < LATTE_TEXTURE_UNITS; unit++) {
+		if (program.slots[unit] == NO_SLOT)
+			continue;
+		const uint32_t *const words = &registers[textures + unit * WORDS_PER_RESOURCE];
+		static const uint8_t dimensions[8] = { LATTE_TEXTURE_2D, LATTE_TEXTURE_2D, LATTE_TEXTURE_3D, LATTE_TEXTURE_CUBE,
+			LATTE_TEXTURE_ARRAY, LATTE_TEXTURE_ARRAY, LATTE_TEXTURE_2D, LATTE_TEXTURE_2D };
+		const bool points = (program.facts.gathered_textures | program.facts.shadow_textures) >> unit & 1;
+		const uint32_t sampler = unit + (program.pixel ? 0 : VERTEX_SAMPLER);
+		bound.push_back({ program.slots[unit] + (program.pixel ? 0u : (uint32_t)VERTEX_TEXTURE_SLOT),
+			texture_cache_get(words, dimensions[words[0] & 7]),
+			sampler_state(&registers[SAMPLERS + sampler * WORDS_PER_SAMPLER], points) });
+	}
+}
+
+enum : uint32_t {
+	// Pictures of up to this many pixels a side are kept while what they are made from is the same.
+	KEPT_SIDE = 64,
+	LIGHT_FRAMES = 4,
+	LIGHT_DRAWS_MOST = 32,
+	// CB_COLOR_CONTROL's blend enables.
+	BLENDS = 0xFF00,
+	GAMEPAD_WIDTH = 854,
+	GAMEPAD_HEIGHT = 480,
+	CB_COLOR0_TILE = 0xA030,
+	CB_COLOR0_FRAG = 0xA038,
+};
+
+uint64_t mix(uint64_t hash, uint64_t value)
+{
+	hash = (hash ^ value) * 0x9E3779B97F4A7C15ull;
+	return hash ^ hash >> 32;
+}
+
+// The game draws some 40 light maps of 48x48 every frame, each with one triangle over all of it: all that such a
+// picture is made from, or 0 for a draw that isn't one or that reads another picture. kind: that without the constants.
+uint64_t recipe_kind(const uint32_t *registers, const ShaderProgram &pixel, const ShaderProgram &vertex,
+	const std::vector<BoundTexture> &textures, uint32_t vertices)
+{
+	const uint32_t width = registers[CB_COLOR0_TILE] & 0xFFFF, height = registers[CB_COLOR0_FRAG];
+	if (vertices != 3 || !width || width > KEPT_SIDE || height > KEPT_SIDE || !(pixel.facts.color_outputs & 1) ||
+		registers[CB_TARGET_MASK] != 0xF || (registers[DB_DEPTH_CONTROL] & 3) || (registers[CB_COLOR_CONTROL] & BLENDS))
+		return 0;
+	uint64_t hash = mix(pixel.code_hash, vertex.code_hash);
+	for (const BoundTexture &bound : textures)
+		hash = mix(hash, (uint64_t)bound.texture.address << 32 | bound.slot);
+	return hash | 1;
+}
+
+// The whole of it: the kind, and the constants' values.
+uint64_t recipe(const uint32_t *registers, const ShaderProgram &pixel, const ShaderProgram &vertex, uint64_t kind)
+{
+	uint64_t hash = kind;
+	static float values[CONSTANTS][4];
+	for (const ShaderProgram *program : { &pixel, &vertex }) {
+		read_constants(registers, *program, values);
+		for (uint32_t i = 0; i < program->constants_end; i++) {
+			uint64_t halves[2];
+			memcpy(halves, values[i], sizeof halves);
+			hash = mix(mix(hash, halves[0]), halves[1]);
+		}
+	}
+	return hash | 1;
+}
+
+// They are over the view's directions, so a turning camera changes all of them in every frame, a pass each. The world map
+// makes each twice, for the television's view and the GamePad's, which isn't drawn here: one that nothing read in the last
+// frame isn't made. The light on a model may be a few frames late, so each is made again in one frame of LIGHT_FRAMES, a
+// part of them in each, unless both of a frame's are read.
+bool light_can_wait(RenderSurface &light, uint64_t kind)
+{
+	const uint64_t frame = gpu_upload_frame();
+	if (light.recipe_frame == frame) {
+		light.recipe_draw = std::min<uint32_t>(light.recipe_draw + 1, LIGHT_DRAWS_MOST - 1);
+	} else {
+		light.recipe_read_before = light.recipe_frame + 1 == frame ? light.recipe_reads : ~0u;
+		light.recipe_reads = light.recipe_draw = 0;
+		light.recipe_frame = frame;
+	}
+	if (!light.recipe || light.recipe_kind != kind)
+		return false;
+	const uint32_t read = light.recipe_read_before;
+	const bool one = !(read & (read - 1));
+	return !(read >> light.recipe_draw & 1) || (one && (frame + (mix(light.address, 1) >> 32)) % LIGHT_FRAMES);
+}
+
+// Passes the console does without, each of which took the picture out of eDRAM and back. True for a draw that is done.
+bool screen_pass(const uint32_t *registers, uint64_t shader)
+{
+	switch (shader) {
+	case BLUR_SHRINK:
+	case BLUR_DRAW:
+	case EDGES_LUMA:
+		return true;
+	case SCREEN_COPY:
+	case EDGES_DRAW:
+		break;
+	default:
+		return false;
+	}
+	RenderSurface *const from = targets_find(registers[TEXTURE_WORDS_PS + 2] << 8);
+	RenderSurface *const to = targets_color(registers, 0);
+	if (!from || !to || from == to || from->width != to->width || from->height != to->height || from->depth)
+		return false;
+	if (!(shader == EDGES_DRAW ? targets_rename(from, to) : targets_hand_over(from, to)))
+		targets_copy(from, to);
+	return true;
+}
+
+// One triangle over the whole of the colour buffers, which keeps nothing of what was there.
+bool covers(const uint32_t *registers, uint32_t count, const RenderSurface &surface)
+{
+	if (count != 3 || (registers[DB_DEPTH_CONTROL] & 3) || (registers[CB_COLOR_CONTROL] & BLENDS) ||
+		(registers[SX_ALPHA_TEST_CONTROL] & ALPHA_TEST_ON))
+		return false;
+	LatteViewport view;
+	latte_viewport(registers, &view);
+	const uint32_t top_left = registers[PA_SC_GENERIC_SCISSOR_TL], bottom_right = registers[PA_SC_GENERIC_SCISSOR_BR];
+	return view.x <= 0 && view.y <= 0 && view.x + view.width >= (float)surface.width &&
+		view.y + view.height >= (float)surface.height && !(top_left & SCISSOR_MASK) && !(top_left >> 16 & SCISSOR_MASK) &&
+		(bottom_right & SCISSOR_MASK) >= surface.width && (bottom_right >> 16 & SCISSOR_MASK) >= surface.height;
+}
+
+bool begin_targets(const uint32_t *registers, const ShaderProgram &pixel, uint32_t count, uint32_t &mask)
+{
+	RenderSurface *colors[XSDK_COLOR_TARGETS] = {};
+	mask = 0;
+	for (uint32_t i = 0; i < XSDK_COLOR_TARGETS; i++)
+		if ((registers[CB_TARGET_MASK] >> i * 4 & 0xF) && (pixel.facts.color_outputs >> i & 1)) {
+			colors[i] = targets_color(registers, i);
+			if (colors[i])
+				mask |= (registers[CB_TARGET_MASK] >> i * 4 & 0xF) << i * 4;
+		}
+	const uint32_t control = registers[DB_DEPTH_CONTROL];
+	// Stencil test or depth test.
+	const bool uses_depth = control & 3;
+	RenderSurface *depth = targets_depth(registers);
+	const RenderSurface *first = nullptr;
+	for (RenderSurface *color : colors)
+		first = first ? first : color;
+	// One that isn't tested stays with its colour, so the draws after that test it don't set the targets again.
+	if (depth && !uses_depth && (!first || first->width != depth->width || first->height != depth->height))
+		depth = nullptr;
+	// Channels left as they are, but for an alpha the format has no use for, need the old picture.
+	const uint32_t written = registers[CB_TARGET_MASK] & 0xF;
+	const bool whole = colors[0] && first == colors[0] && !colors[1] && written == 0xF && covers(registers, count, *colors[0]);
+	if (!targets_begin(colors, depth, whole))
+		return false;
+	if (uses_depth)
+		targets_use_depth();
+	if (depth && targets_slot(depth) >= 0 && ((control & 6) == 6 || (control & 1)))
+		depth->dirty = true;
+	return true;
+}
+
+// Raw registers where they say more than what is made of them.
+void trace_draw(const uint32_t *registers, uint32_t primitive, uint32_t count, uint32_t mask,
+	const LatteViewport &viewport, uint32_t left, uint32_t top, uint32_t right, uint32_t bottom)
+{
+	const RenderSurface *const color = targets_color(registers, 0), *const depth = targets_depth(registers);
+	LOG("[trace] draw %u x%u to %08X depth %08X mask %X, view %.0f,%.0f %.0fx%.0f z %.2f..%.2f, scissor %u,%u-%u,%u", primitive,
+		count, color ? color->address : 0, depth ? depth->address : 0, mask, viewport.x, viewport.y, viewport.width,
+		viewport.height, viewport.min_depth, viewport.max_depth, left, top, right, bottom);
+	LOG("[trace]   ps %08X vs %08X, depth %08X blend %08X color %08X, textures %08X %08X %08X", registers[SQ_PGM_START_PS] << 8,
+		registers[SQ_PGM_START_VS] << 8, registers[DB_DEPTH_CONTROL], registers[CB_BLEND0_CONTROL], registers[CB_COLOR_CONTROL],
+		registers[TEXTURE_WORDS_PS + 2] << 8, registers[TEXTURE_WORDS_PS + 2 + WORDS_PER_RESOURCE] << 8,
+		registers[TEXTURE_WORDS_PS + 2 + 2 * WORDS_PER_RESOURCE] << 8);
+}
+
+// 16 or 32-bit indices from the first vertex copied; returns their address.
+uint32_t write_indices(const Indices &indices, bool wide, const GpuUpload &memory)
+{
+	const uint32_t count = (uint32_t)indices.values.size(), bytes = count * (wide ? 4 : 2);
+	const uint32_t *const values = indices.values.data();
+	if (wide) {
+		for (uint32_t i = 0; i < count; i++)
+			memory.words[i] = values[i] - indices.first;
+	} else {
+		for (uint32_t i = 0; i < count; i += 2)
+			memory.words[i / 2] = (values[i] - indices.first) << 16 | (i + 1 < count ? values[i + 1] - indices.first : 0);
+	}
+	xsdk_gpu_invalidate(memory.address, bytes + 2);
+	return memory.address;
+}
+
+}
+
+void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitive, uint32_t count, uint32_t index_type,
+	uint32_t index_address, uint32_t base_vertex, uint32_t instances)
+{
+	if (!count || !instances || (registers[PA_CL_CLIP_CNTL] & RASTER_OFF))
+		return;
+	// Only the television's picture is shown.
+	if ((registers[CB_COLOR0_TILE] & 0xFFFF) == GAMEPAD_WIDTH && registers[CB_COLOR0_FRAG] == GAMEPAD_HEIGHT)
+		return;
+	D3D9RenderStates states;
+	const uint32_t needs = latte_to_d3d9_states(registers, &states);
+	if (needs & LATTE_CULLS_ALL)
+		return;
+
+	static std::vector<VertexAttribute> attributes;
+	if (!vertex_attributes(registers, attributes)) {
+		g_totals.no_shader++;
+		return;
+	}
+	uint32_t semantics[8] = {};
+	for (const VertexAttribute &attribute : attributes)
+		semantics[attribute.semantic / 32] |= 1u << attribute.semantic % 32;
+	ShaderProgram *const pixel = shader_cache_pixel(registers);
+	ShaderProgram *const vertex =
+		pixel && pixel->usable ? shader_cache_vertex(registers, semantics, pixel->facts.interpolators) : nullptr;
+	if (!vertex || !vertex->usable) {
+		g_totals.no_shader++;
+		return;
+	}
+
+	if (screen_pass(registers, pixel->code_hash))
+		return;
+
+	static Indices indices;
+	if (!find_indices(registers, primitive, count, index_type, index_address, indices)) {
+		g_totals.odd_primitive++;
+		return;
+	}
+	if (!indices.count)
+		return;
+	if (indices.count > VERTICES_MOST) {
+		g_totals.no_room++;
+		return;
+	}
+
+	static std::vector<BoundTexture> textures;
+	textures.clear();
+	// These may leave eDRAM, so the targets come after.
+	find_textures(registers, *pixel, textures);
+	find_textures(registers, *vertex, textures);
+	const uint64_t kind = recipe_kind(registers, *pixel, *vertex, textures, count);
+	RenderSurface *const kept = kind ? targets_color(registers, 0) : nullptr;
+	const bool waits = kept && light_can_wait(*kept, kind);
+	const bool there = kept && (kept->stored || kept->dirty) && targets_slot(kept) < 0;
+	const uint64_t made_from = kept && !(waits && there) ? recipe(registers, *pixel, *vertex, kind) : 0;
+	if (there && (waits || kept->recipe == made_from)) {
+		kept->cleared = false;
+		g_debug_counts.kept++;
+		return;
+	}
+	uint32_t mask;
+	if (!begin_targets(registers, *pixel, count, mask)) {
+		g_totals.no_target++;
+		return;
+	}
+
+	for (uint32_t i = 0; i < XSDK_COLOR_TARGETS; i++)
+		states.values[d3d9_color_write_state(i)] = mask >> i * 4 & 0xF;
+	if (!targets_have_depth())
+		states.values[D3D9_RS_ZENABLE] = states.values[D3D9_RS_ZWRITEENABLE] = states.values[D3D9_RS_STENCILENABLE] = 0;
+	d3d9_set_render_states(device, &states);
+	LatteViewport viewport;
+	latte_viewport(registers, &viewport);
+	const uint32_t wide_as = targets_width(), high_as = targets_height();
+	const uint32_t drawn_width = targets_drawn_width(), drawn_height = targets_drawn_height();
+	const float across = (float)drawn_width / (float)wide_as, down = (float)drawn_height / (float)high_as;
+	d3d9_set_viewport(device, viewport.x * across, viewport.y * down, viewport.width * across, viewport.height * down,
+		viewport.min_depth, viewport.max_depth);
+	const uint32_t top_left = registers[PA_SC_GENERIC_SCISSOR_TL], bottom_right = registers[PA_SC_GENERIC_SCISSOR_BR];
+	const uint32_t left = (top_left & SCISSOR_MASK) * drawn_width / wide_as;
+	const uint32_t top = (top_left >> 16 & SCISSOR_MASK) * drawn_height / high_as;
+	const uint32_t right = (std::min(bottom_right & SCISSOR_MASK, wide_as) * drawn_width + wide_as - 1) / wide_as;
+	const uint32_t bottom = (std::min(bottom_right >> 16 & SCISSOR_MASK, high_as) * drawn_height + high_as - 1) / high_as;
+	if (left >= right || top >= bottom)
+		return;
+	xsdk_gpu_set_scissor(left, top, right - left, bottom - top);
+	float blend[4];
+	memcpy(blend, &registers[CB_BLEND_RED], sizeof blend);
+	xsdk_gpu_set_blend_constants(blend);
+
+	if (g_trace)
+	{
+		trace_draw(registers, primitive, count, mask, viewport, left, top, right, bottom);
+		LOG("[trace]   ps %016llX interpolators %X outputs %X, vs %016llX interpolators %X", (unsigned long long)pixel->code_hash,
+			(unsigned)pixel->facts.interpolators, (unsigned)pixel->facts.color_outputs, (unsigned long long)vertex->code_hash,
+			(unsigned)vertex->facts.interpolators);
+		for (const BoundTexture &bound : textures)
+			LOG("[trace]   texture slot %u: %ux%u", (unsigned)bound.slot, (unsigned)bound.texture.width,
+				(unsigned)bound.texture.height);
+	}
+	const bool wide = indices.count > 65536;
+	uint32_t index_buffer = indices.address;
+	if (indices.total && !index_buffer) {
+		const GpuUpload memory = gpu_upload_take(indices.total * (wide ? 4 : 2) + 2);
+		if (!memory.words) {
+			g_totals.no_room++;
+			return;
+		}
+		index_buffer = write_indices(indices, wide, memory);
+	}
+	bool varies = false;
+	for (const VertexAttribute &attribute : attributes)
+		varies |= attribute.per_instance;
+	for (uint32_t instance = 0; instance < (varies ? instances : 1); instance++) {
+		const VertexStreams *made = nullptr;
+		if (!vertex_streams_make(registers, attributes, vertex->facts.inputs, { indices.first + base_vertex, indices.count },
+				instance, made)) {
+			g_totals.no_room++;
+			return;
+		}
+		const VertexStreams &streams = *made;
+		if (g_trace && instance == 0) {
+			for (const VertexAttribute &attribute : attributes)
+				LOG("[trace]   attribute %u: buffer %u, format %X, offset %u, endian %u", attribute.semantic, attribute.buffer,
+					(unsigned)attribute.format, (unsigned)attribute.offset, attribute.endian);
+			for (uint32_t stream = 0; stream < streams.count; stream++) {
+				const uint32_t *const words = (const uint32_t *)(PHYSICAL_VIEW + streams.streams[stream].address);
+				LOG("[trace]   stream %u, %u bytes: %08X %08X %08X %08X %08X %08X %08X %08X", (unsigned)stream,
+					(unsigned)streams.streams[stream].bytes, words[0], words[1], words[2], words[3], words[4], words[5], words[6],
+					words[7]);
+			}
+		}
+		const XsdkShader *const laid = shader_cache_laid_out(*vertex, streams.layout);
+		if (!laid) {
+			g_totals.no_shader++;
+			return;
+		}
+		d3d9_set_shaders(device, laid, &pixel->shader, nullptr);
+		d3d9_apply(device);
+		if (instance == 0) {
+			set_constants(registers, *vertex);
+			set_constants(registers, *pixel);
+			for (const BoundTexture &bound : textures)
+				xsdk_gpu_set_texture(bound.slot, &bound.texture, &bound.sampler);
+		}
+		for (uint32_t stream = 0; stream < streams.count; stream++)
+			xsdk_gpu_set_vertices(stream, streams.streams[stream].address, streams.streams[stream].bytes);
+		if (!index_buffer) {
+			xsdk_gpu_draw(indices.xenos_primitive, count);
+		} else {
+			const uint32_t total = indices.total;
+			for (uint32_t start = 0; start < total; start += INDICES_MOST)
+				xsdk_gpu_draw_indexed(indices.xenos_primitive, index_buffer + start * (wide ? 4 : 2),
+					std::min<uint32_t>(total - start, INDICES_MOST), wide);
+		}
+	}
+	if (kept) {
+		kept->recipe = made_from;
+		kept->recipe_kind = kind;
+	}
+	g_totals.drawn++;
+	g_debug_counts.draws++;
+	g_debug_counts.vertices += indices.count;
+}
+
+void latte_draw_trace(bool on)
+{
+	g_trace = on;
+}
+
+DrawTotals latte_draw_totals()
+{
+	const DrawTotals totals = g_totals;
+	g_totals = {};
+	return totals;
+}

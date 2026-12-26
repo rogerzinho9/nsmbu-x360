@@ -1,0 +1,23 @@
+// Reads the data that has names for addresses (x360_streamed_data.h).
+#ifndef X360_RENDER_STREAMED_DATA_H
+#define X360_RENDER_STREAMED_DATA_H
+
+#include <cstdint>
+
+#include "x360_streamed_data.h"
+
+inline bool streamed(uint32_t address)
+{
+	return address >= X360_STREAMED_BASE && address < X360_STREAMED_END;
+}
+
+// What is read at once by one draw or texture: its vertex buffers, one each, its indices, and a texture's two parts.
+enum { STREAMED_INDICES = 16, STREAMED_TEXTURE = 17, STREAMED_SLOTS = 18 };
+
+// Reads these bytes from the file and returns where they are, an address the guest's own can stand in for, or 0. They stay
+// there until the next read into the same slot. What the file doesn't have is zero.
+uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes);
+// For the log: reads and bytes since the last call.
+void streamed_log_use();
+
+#endif

@@ -1,0 +1,27 @@
+/build/
+/out/
+/third_party/
+__pycache__/
+# Nada derivado do jogo entra no git, inclusive o .xex final (contém o código recompilado), o shaders.bin (os shaders do
+# jogo) e os logs (podem trazer trechos deles).
+*.xex
+*.elf
+*.rpx
+*.rpl
+*.wux
+*.wud
+*.iso
+*.key
+keys.txt
+*.log
+*.map
+*.bin
+*.gpu
+*.szs
+*.sarc
+*.bfres
+*.gtx
+/game/
+/content/
+/code/
+/meta/

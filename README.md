@@ -1,0 +1,110 @@
+# nsmbu-x360
+
+Camada de Xbox 360 para o [nsmbu-recomp](https://github.com/nsmbu-recomp/nsmbu-recomp): o recompilador e o runtime vêm de lá, e aqui fica só o que é
+do console. O alvo é um 360 com RGH ou JTAG.
+
+**Estado:** num Xbox 360 o jogo já passou por título, menus e abertura e chegou ao mapa-múndi: 60 fps no título e 38 a 39 no
+mapa. Ali ele caiu por falta de memória; o conserto ainda não foi testado no console. No X360 Mobile (Android) ele faz o
+mesmo caminho, mais devagar. Nenhuma fase foi testada.
+
+Este projeto não contém código nem dados do jogo. Use a sua própria cópia. O `nsmbu_game.xex` contém o código
+recompilado dela e o `shaders.bin`, os shaders dela, portanto não os distribua.
+
+## Painel de depuração
+
+O jogo mostra no canto da tela os quadros por segundo, os milissegundos por quadro e estatísticas do renderer e da memória.
+Apertar os dois analógicos juntos troca entre painel inteiro, só FPS e nada. A cada 5 segundos os mesmos números vão para o
+`default.log`, ao lado do `.xex`.
+
+O tempo do quadro se divide em `render` (CPU montando os comandos), `GPU/tela` (espera pela GPU e pela TV) e `espera o jogo`
+(o renderer parado até a lógica do jogo mandar mais). O maior dos três é o gargalo.
+
+## O que é preciso ao lado
+
+As pastas ficam uma ao lado da outra: `nsmbu-recomp` (clonada do endereço acima, na revisão `f6d85dab`) e
+esta. O xsdk e o xsdk-gcc, usados para compilar para o 360, não vêm aqui; veja "Compilar". `tools/stage.py` cita trechos do
+nsmbu-recomp, que é MPL 2.0.
+
+## Decompilar o jogo
+
+Ponha as chaves em `../nsmbu-recomp/game/keys.txt`:
+
+```
+common = <chave comum do Wii U, 32 dígitos hexadecimais>
+0005000010101e00 = <chave do disco europeu>
+```
+
+Depois rode `tools/decompile.py`. Ele extrai o `.wux`, traduz `red-pro2.rpx` para C em `../nsmbu-recomp/build/gen` e lista
+seções, funções e dependências em `../nsmbu-recomp/build/analysis`. Leva cerca de 3 minutos e ocupa 2 GB.
+
+## Compilar
+
+```
+./build.sh              # build/nsmbu.xex
+./build.sh gamecode     # o código do jogo
+./build.sh cafe         # a camada de compatibilidade (Cafe OS, GX2, áudio, controle, texturas)
+./build.sh nsmbu_game   # build/nsmbu_game.xex: o jogo ligado à camada
+```
+
+O script usa `~/Ports/tools/xsdk` e `~/Ports/tools/xsdk-gcc`. Para outros caminhos, defina `XSDK_ROOT` e `XSDK_GCC`.
+
+## Otimizar os shaders
+
+`tools/make_shader_pack.py PASTA_DO_JOGO shaders.bin` compila e otimiza no PC os shaders da sua cópia. Ponha o
+`shaders.bin` ao lado do `.xex`. Sem ele o jogo também abre: cada shader é compilado na hora, sem otimização.
+
+Quando falta uma variante, o log do jogo ganha uma linha `shader variant`. Rode de novo com o log no fim do comando para
+incluí-la.
+
+## Reduzir os recursos
+
+`tools/shrink_assets.py PASTA/content SAIDA/content` faz versões menores dos arquivos do jogo. Copie a saída por cima da
+pasta `content` que vai para o console; a cópia original não muda. **O mapa-múndi precisa deste passo:** ele grava em
+`Common/course_select/worlds.gpu` os modelos e texturas dos nove mundos, 125 MB que o jogo passa a ler aos poucos. O
+resto é o código-fonte dos shaders, que o jogo carrega e não usa.
+
+## Testar
+
+| Onde | Como | O que cobre |
+|---|---|---|
+| PC | `tools/run_selftest.py` | semântica da CPU em `include/ppc.h` |
+| PC | `tools/run_texture_test.sh` | conversão das texturas do Wii U |
+| PC | `tests/host/latte_shader_test.py` | shaders traduzidos dão o mesmo resultado que os originais |
+| PC | `tests/host/post_recomp_test.py PASTA` | funções divididas iguais às originais; PASTA é a saída do `recomp.py` antes do `post_recomp.py` |
+| PC | `tools/check_upstream.sh` | quais arquivos do runtime já compilam para o 360 |
+| Console | copie `build/nsmbu.xex` e abra pelo Aurora | endereços de memória, CPU e vídeo |
+
+No console, tela **verde** significa que tudo passou e **vermelha** que algo falhou. Back encerra. O resultado de cada
+teste fica em `nsmbu.log`, ao lado do `.xex`.
+
+### No X360 Mobile (Android)
+
+1. Copie para `Android/media/emu.x360mobile.com/nsmbu/` o `nsmbu_game.xex`, renomeado para `default.xex`, e a pasta
+   `game` com `code`, `content` e `meta`. Nesse lugar o app lê os arquivos direto, sem a cópia temporária de 1,8 GB.
+2. Crie ao lado um `dbgprint.txt` não vazio: o log do jogo aparece no `adb logcat`, em linhas com `(DbgPrint)`.
+3. No app, adicione a pasta e, em Opções de jogo, mude `enable_early_precompilation` para `false`. Com ela ligada, o app
+   traduz as 84 mil funções na abertura, e o Android o encerra por falta de memória.
+
+Antes de mover ou apagar a pasta, remova o jogo da lista do app: com a pasta ausente, o app fecha ao abrir.
+
+## Pastas
+
+```
+include/x360_memory_map.h     endereços e orçamento de memória
+src/main.c                    estágio 0
+src/guest_memory.c            reserva a memória do jogo
+src/world_cache.c             carrega cada mundo quando o mapa o pede
+src/selftest.c                testes da CPU
+src/render/                   API no estilo D3D9 sobre a GPU do xsdk, desenhos, shaders e texturas do GX2
+src/platform/                 áudio e controle
+tools/decompile.py            do .wux ao C
+tools/post_recomp.py          ajusta o C gerado; o decompile.py já o chama
+tools/memory_patches.py       reduz as reservas de memória do jogo; o decompile.py já o chama
+tools/tail_branches.py        ajusta os saltos do .xex para o Xenia; a compilação já o chama
+tools/make_shader_pack.py     otimiza os shaders
+tools/shrink_assets.py        reduz os arquivos do jogo e separa os dados do mapa
+tools/stage.py                copia o runtime para build/stage e troca o que é de PC
+tools/                        análise do executável e testes que rodam no PC
+docs/ARQUITETURA.md           decisões técnicas e riscos
+docs/ROADMAP.md               estágios e critério de conclusão de cada um
+```
