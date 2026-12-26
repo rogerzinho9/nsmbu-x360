@@ -40,7 +40,17 @@ as mesmas instruções do Wii U, e o `post_recomp.py` faz o mesmo no código do 
 ordem; sem ele, uma thread que terminava podia derrubar o jogo.
 
 **O jogo reserva menos memória.** `tools/memory_patches.py` muda constantes do código para encolher reservas pensadas para
-o Wii U, como o cache do mapa (180 para 64 MB) e o heap de som (240 para 12 MB).
+o Wii U, como o cache do mapa (180 para 64 MB).
+
+**O mapa e o som ficam fora da MEM2.** Os dois heaps são criados no boot e nunca saem, e o que eles deixam da MEM2 é onde as
+fases são montadas: sem isso, a 1-1 não tinha endereços livres e o jogo fechava ao entrar nela. `guest_memory.c`
+(`guest_heap_low`) põe o cache do mapa logo abaixo da MEM2 e os sons em 0x40000000, a faixa de páginas de 64 KB.
+
+**Os sons são lidos do disco enquanto tocam.** No menu, o jogo carrega o arquivo de som inteiro, 228 MB, e o que não cabe fica
+mudo. Aqui ele recebe os endereços, sem memória por trás, e só o que ele mesmo lê: os índices e o começo de cada som, uns
+8 MB. O mixer pega as amostras do arquivo por um cache de 3 MB (`src/platform/sound_stream.cpp`). Um som que ainda não chegou
+espera, sem ruído. Se o console recusar a faixa em 0x40000000, sobram 78 MB de endereços e parte das músicas não toca; o log
+avisa.
 
 **Uma página só tem memória enquanto um heap a usa.** Os 496 MB de endereços da MEM2 são só reservados. `guest_memory.c`
 dá memória a uma página quando um heap entrega o bloco e a retoma quando falta. Os 288 MB são uma meta: acima deles o jogo
@@ -49,14 +59,22 @@ continua, e o log avisa.
 **Texturas pequenas dividem páginas.** O kernel dá no mínimo 64 KB por alocação, e o mapa tem mais de 350 texturas de uns 3 KB:
 sozinhas, ocupavam 22 MB. `gpu_pool.cpp` divide cada página em blocos de 4 KB, o alinhamento que a GPU pede.
 
+**No console, um bloco grande só ganha memória onde é tocado.** O jogo zera ou nem usa boa parte do que pede. A falha do
+primeiro acesso chega a `src/fault_log.c`, e `guest_memory_touch` dá memória a até 64 KB em volta. O kernel não falha assim,
+ele devolve erro: antes de passar memória do jogo a ele, chame `guest_heap_commit`. O X360 Mobile não tem esse gancho, e nele
+os blocos ganham memória inteiros; `tests/host/guest_memory_test.c` testa isso no PC, com falhas de verdade.
+
+**Uma textura em camadas ocupa pelo menos 4.** É o que o Xenos reserva para uma 3D. As fontes de ícones, de uma camada, viram
+DXT5 ao carregar (`dxt5.cpp`), e da fonte do texto só ficam as folhas com letras ocidentais (`latte_kept_slices`).
+
 **Uma textura não fica duas vezes na memória.** Depois de alguns quadros de uso, a cópia do jogo de uma textura comprimida
 devolve a memória e só a da GPU fica (`texture_cache.cpp`, `guest_memory_take`).
 
 **Os mundos do mapa são lidos do disco.** O mapa mantém os nove mundos carregados, 130 MB. `shrink_assets.py` separa os dados
 da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x40000000 são nomes para os bytes desse arquivo
-(`streamed_data.cpp`), lidos no primeiro desenho.
+(`streamed_data.cpp`), lidos no primeiro desenho, por um cache que lê adiante em volta do último pedido.
 
-**A cena é desenhada em 1024x576**, para caber na eDRAM de uma vez, e as sombras em 1024x256. O desfoque do fundo, o FXAA e a
+**A cena é desenhada em 1024x576**, para caber na eDRAM de uma vez, e os blocos comuns a todas as fases em 1024x256. O desfoque do fundo, o FXAA e a
 imagem do GamePad não são feitos.
 
 **Os mapas de luz são refeitos em rodízio.** São cerca de 50 texturas de 48x48, uma passagem cada. As que não mudam são
@@ -83,6 +101,11 @@ cerca de um terço do tamanho.
 
 **Campos de bits saem da CPU.** O Xenos não tem ALU inteira e um float guarda 24 bits. Quando um shader extrai bits de uma
 constante, o tradutor registra o campo (`LatteShader::bit_fields`) e `latte_draw.cpp` envia o valor pronto.
+
+**Alvos que começam com o que está na memória.** O conjunto de blocos comum a todas as fases (2048x512) é carregado pela CPU
+no endereço de um alvo, e a GPU desenha por cima só os blocos que se mexem. Por isso o primeiro desenho num alvo parte do que
+a memória do jogo tem lá (`draw_memory`, em `render_targets.cpp`). Pelo mesmo motivo, quando a CPU escreve no lugar de um
+alvo, a imagem dele é esquecida (`look_at_memory`): na fase seguinte pode haver uma textura ali.
 
 **Vários alvos no mesmo endereço.** O jogo reusa a MEM1 dentro do quadro: o mesmo endereço é cor de 1280x720, depois de
 640x360, depois profundidade. `render_targets.cpp` guarda uma textura para cada uso; a primeira da lista é a atual.

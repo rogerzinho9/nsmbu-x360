@@ -72,6 +72,10 @@ resto é o código-fonte dos shaders, que o jogo carrega e não usa.
 | PC | `tools/run_texture_test.sh` | conversão das texturas do Wii U |
 | PC | `tests/host/latte_shader_test.py` | shaders traduzidos dão o mesmo resultado que os originais |
 | PC | `tests/host/post_recomp_test.py PASTA` | funções divididas iguais às originais; PASTA é a saída do `recomp.py` antes do `post_recomp.py` |
+| PC | `tests/host/sound_stream_test.cpp ARQUIVO.bfsar` | os sons lidos do disco são iguais aos do arquivo; compile como diz o começo do teste |
+| PC | `tests/host/guest_memory_test.c` | o que é escrito em páginas que só ganham memória ao ser tocadas não se perde |
+| PC | `tests/host/streamed_data_test.cpp ARQUIVO` | o que o cache do mapa devolve é o que está no arquivo; ARQUIVO é criado pelo teste |
+| PC | `tests/host/dxt5_test.cpp` | o erro da compressão das fontes é pequeno |
 | PC | `tools/check_upstream.sh` | quais arquivos do runtime já compilam para o 360 |
 | Console | copie `build/nsmbu.xex` e abra pelo Aurora | endereços de memória, CPU e vídeo |
 

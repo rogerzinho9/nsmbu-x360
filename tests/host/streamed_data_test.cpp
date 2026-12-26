@@ -1,0 +1,75 @@
+// Runs src/render/streamed_data.cpp on the PC over a file made here: what is read must be the file's, whatever was read
+// ahead or gave its place. usage: c++ -std=c++20 -Iinclude -Isrc/render tests/host/streamed_data_test.cpp
+// -lpthread -o T && T FILE_TO_MAKE
+#include <chrono>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+
+// Whole, for its slots: the addresses it returns are of 32 bits.
+#include "../../src/render/streamed_data.cpp"
+
+static const char *g_name;
+static uint32_t g_most = 16 << 20;
+
+const char *streamed_host_file() { return g_name; }
+void *streamed_host_memory(uint32_t bytes) { return bytes <= g_most ? malloc(bytes) : nullptr; }
+void streamed_host_free(void *memory) { free(memory); }
+void streamed_host_thread() {}
+void streamed_host_sleep(uint32_t ms) { std::this_thread::sleep_for(std::chrono::microseconds(ms * 20)); }
+void streamed_host_log(const char *format, ...)
+{
+	va_list arguments;
+	va_start(arguments, format);
+	vprintf(format, arguments);
+	va_end(arguments);
+	puts("");
+}
+
+static uint32_t next()
+{
+	static uint32_t seed = 1;
+	seed = seed * 1664525 + 1013904223;
+	return seed >> 4;
+}
+
+int main(int count, char **arguments)
+{
+	if (count < 2)
+		return 2;
+	g_name = arguments[1];
+	constexpr uint32_t WORDS = (24 << 20) / 4 + 777;
+	std::vector<uint32_t> words(WORDS + (1 << 18));
+	for (uint32_t i = 0; i < WORDS; i++)
+		words[i] = i * 2654435761u + 1;
+	FILE *const file = fopen(g_name, "wb");
+	fwrite(words.data(), 4, WORDS, file);
+	fclose(file);
+	bool good = true;
+	uint32_t near = 0;
+	for (uint32_t round = 0; round < 60000; round++) {
+		if (round % 8 == 0)
+			streamed_end_frame(round % 20000 == 10000);
+		// The memory may be less, or none.
+		g_most = round < 20000 ? 16 << 20 : round < 40000 ? 2 << 20 : 0;
+		if (round % 3000 == 0)
+			near = next() % WORDS;
+		const uint32_t first = (near + next() % (1 << 18)) % WORDS;
+		const uint32_t bytes = 4 + next() % (next() % 50 ? 6000 : 900000);
+		const uint32_t slot = next() % STREAMED_SLOTS;
+		const uint32_t place = streamed_read(slot, X360_STREAMED_BASE + first * 4, bytes);
+		const uint8_t *const read = (const uint8_t *)g_slots[slot].data();
+		good &= place && !memcmp(read, &words[first], bytes);
+		streamed_done();
+	}
+	streamed_log_use();
+	remove(g_name);
+	puts(good ? "PASS" : "FAIL");
+	fflush(stdout);
+	// The thread that reads ahead never ends.
+	_Exit(!good);
+}

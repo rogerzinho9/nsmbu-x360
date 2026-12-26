@@ -1,5 +1,6 @@
 #include <bit>
 
+#include "dxt5.h"
 #include "gpu_pool.h"
 #include "latte_texture.h"
 #include "xsdk/gpu.h"
@@ -56,7 +57,14 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 	const bool deep = info.dimension == LATTE_DIMENSION_3D || info.dimension == LATTE_DIMENSION_ARRAY;
 	if ((info.dimension != LATTE_DIMENSION_2D && !cube && !deep) || !latte_texture_format(info.format, format))
 		return STATUS_NOT_SUPPORTED;
-	const uint32_t slices = cube ? (uint32_t)XSDK_CUBE_FACES : deep ? info.slices : 1;
+	const uint32_t slices = cube ? (uint32_t)XSDK_CUBE_FACES : deep ? latte_kept_slices(info.dimension, info.width, info.height, info.slices) : 1;
+	// Xenos gives a 3D texture room for 4 slices at least, so an array of one, as the fonts with pictures are, would take
+	// 4 times its size: 8 MB each.
+	constexpr uint32_t RGBA8 = 0x1A, DXT5 = 0x33, HARDWARE = 0x3F, SMALLEST = 256;
+	const bool encoded = deep && slices == 1 && (info.format & HARDWARE) == RGBA8 && info.width >= SMALLEST &&
+		info.height >= SMALLEST && !(info.width % 4) && !(info.height % 4);
+	if (encoded && !latte_texture_format((info.format & ~HARDWARE) | DXT5, format))
+		return STATUS_NOT_SUPPORTED;
 	// Latte may name more levels than there are down to 1 by 1.
 	const uint32_t most = std::bit_width(info.width > info.height ? info.width : info.height);
 	const uint32_t levels = (!info.mip_address || deep ? 1 : info.levels < most ? info.levels : most) - first;
@@ -86,6 +94,8 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 				gpu_pool_free(texture);
 				return STATUS_NOT_SUPPORTED;
 			}
+			if (encoded)
+				rows = dxt5_encode(rows.data(), info.width, info.height);
 			if (format.halved)
 				halve(rows);
 			xsdk_texture_upload_slice_rows(&texture, level, slice, 0, height, rows.data(),

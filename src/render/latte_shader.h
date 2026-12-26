@@ -17,9 +17,9 @@ enum : uint8_t {
 	LATTE_CONSTANT_BLOCK,
 	// index is the register's, in this stage's half of the register file.
 	LATTE_CONSTANT_REGISTER,
-	// Of the texture index: width, height, 1 / width, 1 / height.
+	// bank is the texture unit: width, height, 1 / width, 1 / height.
 	LATTE_CONSTANT_TEXTURE_SIZE,
-	// Of the texture index: 1 / slices, levels, slices, 0.
+	// bank is the texture unit: 1 / slices, levels, slices, 0.
 	LATTE_CONSTANT_TEXTURE_SLICES,
 	// x is the alpha test's reference.
 	LATTE_CONSTANT_ALPHA_REFERENCE,

@@ -1,10 +1,13 @@
 // Replaces nsmbu-recomp/runtime/src/audio/audio_out.cpp: the runtime's mixer on the console's audio.
 #include "audio/audio_out.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <thread>
 
 #include "audio_ring.h"
+#include "sound_stream.h"
 #include "x360_threads.h"
 #include "xsdk/audio.h"
 #include "xsdk/log.h"
@@ -62,8 +65,26 @@ void init()
 	std::thread(feed).detach();
 }
 
+// Every so often, how loud what the game made was at most, of 32768: 0 is a game that makes no sound, not an output fault.
+static void log_level(const int16_t *stereo, int frames)
+{
+	constexpr int kLogFrames = kRate * 10;
+	static int peak, counted;
+	for (int i = 0; i < frames * 2; i++)
+		peak = std::max(peak, std::abs((int)stereo[i]));
+	if ((counted += frames) < kLogFrames)
+		return;
+	xsdk_log_write("audio: peak %d, %d frames queued, %u missing and %u dropped so far%s", peak, buffered_frames(),
+		(unsigned)g_underrun, (unsigned)g_dropped, g_playing ? "" : ", no output");
+	const SoundStreamCounts counts = sound_stream_counts();
+	xsdk_log_write("audio: %u blocks of sounds read, %u with nothing, waited for %u times", (unsigned)counts.blocks_read,
+		(unsigned)counts.failed, (unsigned)counts.late);
+	peak = counted = 0;
+}
+
 void push(const int16_t *stereo, int frames)
 {
+	log_level(stereo, frames);
 	if (g_playing && frames > 0 && !audio_ring_write(&g_ring, stereo, (uint32_t)frames))
 		g_dropped += (uint32_t)frames;
 }

@@ -19,6 +19,8 @@ enum { STREAMED_INDICES = 16, STREAMED_TEXTURE = 17, STREAMED_SLOTS = 18 };
 uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes);
 // Nothing needs what was read any more: large slots give their memory back. Kept, all of them took 22 MB.
 void streamed_done();
+// Once a frame: what was read goes back when nothing asks for any for a while, or memory is short.
+void streamed_end_frame(bool memory_short);
 // For the log: reads and bytes since the last call.
 void streamed_log_use();
 

@@ -38,6 +38,14 @@ struct LatteTextureFormat {
 // info.dimension's values.
 enum { LATTE_DIMENSION_2D = 1, LATTE_DIMENSION_3D = 2, LATTE_DIMENSION_CUBE = 3, LATTE_DIMENSION_ARRAY = 5 };
 
+// How many of an array's slices are kept. Only the text's font has so many of this size: 24 sheets, 12 MB, the first two
+// with the letters and signs of the languages this version of the game has, and the others with Japanese ones.
+inline uint32_t latte_kept_slices(uint32_t dimension, uint32_t width, uint32_t height, uint32_t slices)
+{
+	constexpr uint32_t FONT_SHEETS = 24, FONT_SIDE = 1024, KEPT = 4;
+	return dimension == LATTE_DIMENSION_ARRAY && slices == FONT_SHEETS && width == FONT_SIDE && height == FONT_SIDE ? KEPT : slices;
+}
+
 // words are a texture's seven registers. False for an empty slot.
 bool latte_texture_info(const uint32_t words[7], LatteTextureInfo &info);
 // False for a format the 360 lacks, or that isn't done here.

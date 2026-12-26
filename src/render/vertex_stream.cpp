@@ -8,6 +8,7 @@
 
 #include "core/runtime.h"
 #include "gpu_upload.h"
+#include "guest_memory.h"
 #include "streamed_data.h"
 #include "xsdk/gpu.h"
 
@@ -408,11 +409,15 @@ enum : uint32_t {
 	KEPT_PARTS = 48,
 	KEPT_PART_BYTES = 1 << 20,
 	KEPT_MOST_BYTES = 24 << 20,
+	// More than that, a world map's while Mario walks over it, only while this much is free.
+	KEPT_SPARE_MB = 28,
 	KEPT_LARGEST_BYTES = 6 << 20,
 	IDLE_FRAMES = 30,
 	// Not drawn for this long, a part's memory goes back; and how long none is asked for after there was none.
 	UNUSED_FRAMES = 300,
 	NO_MEMORY_FRAMES = 60,
+	// The same when memory is short, as when a course loads after the map: only what the GPU may still read stays.
+	UNUSED_FRAMES_SHORT = 8,
 	KEPT_ALIGNMENT = 32,
 	// A draw whose vertices are the same a second time is taken to stay so.
 	SAME_TIMES = 2,
@@ -497,6 +502,12 @@ void empty_part(uint32_t index)
 	g_parts[index].generation++;
 }
 
+bool may_take(uint32_t bytes)
+{
+	return gpu_upload_frame() >= g_no_memory_till && (g_vertex_totals.bytes + bytes <= KEPT_MOST_BYTES ||
+		guest_memory_use().free_mb >= KEPT_SPARE_MB + (bytes >> 20));
+}
+
 // Makes room for this many bytes in a part of their own to fill next; false if draws still read all there is.
 bool next_part(uint32_t size)
 {
@@ -504,7 +515,7 @@ bool next_part(uint32_t size)
 	uint32_t place = 0;
 	while (place < g_part_count && g_parts[place].words)
 		place++;
-	if (place < KEPT_PARTS && g_vertex_totals.bytes + bytes <= KEPT_MOST_BYTES && gpu_upload_frame() >= g_no_memory_till) {
+	if (place < KEPT_PARTS && may_take(bytes)) {
 		volatile uint32_t *const words = xsdk_gpu_alloc(bytes);
 		if (!words)
 			g_no_memory_till = gpu_upload_frame() + NO_MEMORY_FRAMES;
@@ -537,9 +548,11 @@ GpuUpload take_kept(uint32_t bytes)
 	XsdkGpuStats stats;
 	xsdk_gpu_stats(&stats);
 	if (stats.kicks != g_kept_kicks) {
-		// As in gpu_upload.cpp: X360 Mobile can lose what is written to a page the GPU has read from.
+		// As in gpu_upload.cpp: X360 Mobile can lose what is written to a page the GPU has read from. On the console it
+		// would only leave most of the page unused.
 		g_kept_kicks = stats.kicks;
-		g_part_used = (g_part_used + EMULATOR_PAGE - 1) & ~(EMULATOR_PAGE - 1);
+		if (!guest_memory_is_on_demand())
+			g_part_used = (g_part_used + EMULATOR_PAGE - 1) & ~(EMULATOR_PAGE - 1);
 	}
 	if (size > KEPT_LARGEST_BYTES)
 		return {};
@@ -634,7 +647,7 @@ void use(Kept &kept, uint64_t frame)
 
 void vertex_stream_trim(bool memory_short)
 {
-	const uint64_t frame = gpu_upload_frame(), unused = memory_short ? IDLE_FRAMES : UNUSED_FRAMES;
+	const uint64_t frame = gpu_upload_frame(), unused = memory_short ? UNUSED_FRAMES_SHORT : UNUSED_FRAMES;
 	for (uint32_t i = 0; i < g_part_count; i++) {
 		Part &part = g_parts[i];
 		if (!part.words || part.frame + unused > frame)

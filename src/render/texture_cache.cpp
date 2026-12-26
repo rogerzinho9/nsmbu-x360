@@ -141,9 +141,9 @@ void take_source(const LatteTextureInfo &info, Cached &cached)
 }
 
 // Words spread over the base level, so a texture the game wrote again is told from one it only named.
-uint64_t sample_contents(const LatteTextureInfo &info, uint32_t bytes)
+uint64_t sample_contents(uint32_t address, uint32_t bytes)
 {
-	const uint32_t *const words = (const uint32_t *)mem::ptr(info.address);
+	const uint32_t *const words = (const uint32_t *)mem::ptr(address);
 	const uint32_t count = bytes / 4, step = count > SAMPLED_WORDS ? count / SAMPLED_WORDS : 1;
 	uint64_t hash = 0xCBF29CE484222325ull;
 	for (uint32_t i = 0; i < count; i += step)
@@ -344,13 +344,13 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 		g_textures.erase(old);
 		g_changes++;
 	}
-	if (info.address < X360_MEM2_BASE && !guest_memory_has(info.address, base_bytes(info))) {
+	if (info.address < X360_LOW_HEAPS_BASE && !guest_memory_has(info.address, base_bytes(info))) {
 		// A place for buffers to draw to where none is, as nothing was drawn or there was no memory for it.
 		static const float nothing[4] = {};
 		XsdkTexture texture;
 		return dimension == LATTE_TEXTURE_2D && solid(nothing, texture) ? texture : stand_in(dimension);
 	}
-	if (!guest_memory_has(info.address, base_bytes(info)) || (info.mip_address && !guest_memory_has(info.mip_address, 1))) {
+	if (!guest_memory_give(info.address, base_bytes(info)) || (info.mip_address && !guest_memory_give(info.mip_address, 1))) {
 		static uint32_t logged;
 		if (logged++ < 30)
 			LOG("[x360] texture %08X (mips %08X) has no memory: %ux%u, format %X, tiling %u", info.address, info.mip_address, info.width, info.height,
@@ -363,10 +363,10 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 		cached = {};
 		cached.address = info.address;
 		cached.bytes = base_bytes(info);
-		cached.contents = streamed(info.address) ? 0 : sample_contents(info, cached.bytes);
+		cached.contents = streamed(info.address) ? 0 : sample_contents(info.address, cached.bytes);
 		cached.made = make(info, cached);
 	} else if (!streamed(info.address) && written(cached)) {
-		const uint64_t contents = sample_contents(info, cached.bytes);
+		const uint64_t contents = sample_contents(info.address, cached.bytes);
 		if (contents != cached.contents) {
 			if (cached.made)
 				g_retired.emplace_back(cached.texture, gpu_upload_frame());
@@ -408,6 +408,40 @@ void texture_cache_invalidate(uint32_t address, uint32_t bytes)
 		g_writes_gone += WRITES_MOST / 2;
 	}
 	g_writes.push_back(write);
+}
+
+bool texture_cache_written(uint32_t address, uint32_t &seen)
+{
+	constexpr uint64_t RESOURCE_MOST = 32 << 20;
+	const uint32_t first = std::max(seen, g_writes_gone);
+	seen = g_writes_gone + (uint32_t)g_writes.size();
+	for (uint32_t i = first; i < seen; i++) {
+		const Written &write = g_writes[i - g_writes_gone];
+		if (write.address <= address && address < write.end && write.end - write.address <= RESOURCE_MOST)
+			return true;
+	}
+	return false;
+}
+
+uint64_t texture_cache_sample(uint32_t address, uint32_t bytes)
+{
+	return bytes && guest_memory_has(address, bytes) ? sample_contents(address, bytes) : 0;
+}
+
+bool texture_cache_load(const LatteTextureInfo &info, XsdkTexture &texture)
+{
+	const uint8_t *const guest = (const uint8_t *)mem::ptr(0);
+	if (!guest_memory_has(info.address, base_bytes(info)))
+		return false;
+	NTSTATUS status = latte_texture_create(info, guest, texture);
+	if (status == STATUS_NO_MEMORY) {
+		free_unused(GPU_UPLOAD_FRAMES + 1);
+		status = latte_texture_create(info, guest, texture);
+	}
+	if (!NT_SUCCESS(status))
+		return false;
+	g_retired.emplace_back(texture, gpu_upload_frame());
+	return true;
 }
 
 uint64_t texture_cache_bytes()

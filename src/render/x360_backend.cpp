@@ -125,9 +125,9 @@ void copy_surface(
 		// The light maps are drawn from two tables the game's CPU makes as it starts, and has the GPU tile.
 		const LatteSurface made = guest_surface(source), tiled = guest_surface(target);
 		const uint32_t bytes = ld32(target + SURFACE_BYTES);
-		if (tiled.address < X360_MEM2_BASE)
+		if (tiled.address < X360_LOW_HEAPS_BASE)
 			guest_heap_commit(tiled.address, bytes);
-		if (guest_memory_has(made.address, ld32(source + SURFACE_BYTES)) && guest_memory_has(tiled.address, bytes) &&
+		if (guest_memory_give(made.address, ld32(source + SURFACE_BYTES)) && guest_memory_give(tiled.address, bytes) &&
 			latte_surface_copy(made, tiled, (uint8_t *)mem::ptr(0))) {
 			texture_cache_invalidate(tiled.address, bytes);
 			return;
@@ -189,6 +189,7 @@ void swap()
 	const bool memory_short = guest_memory_short();
 	texture_cache_trim(memory_short);
 	vertex_stream_trim(memory_short);
+	streamed_end_frame(memory_short);
 	targets_trim();
 	guest_memory_trimmed();
 	render::note_host_present();

@@ -17,13 +17,31 @@ bool guest_memory_ready(void);
 // name.
 // A heap handed out bytes at address + header, and wrote its own header at address: gives the pages memory. Between two
 // guest_heap_sparse calls of a thread it is a block whose user will ask in turn, as another heap does, so only its ends
-// get memory.
+// get memory. The same goes for a block that is most of a heap below MEM2.
 void guest_heap_block(const void *thread, uint32_t address, uint32_t header, uint32_t bytes);
 void guest_heap_sparse(const void *thread, bool sparse);
+// From now on a fault in a page without memory calls guest_memory_touch: large blocks get their memory so, as they are
+// touched. The kernel's own calls fail in such pages instead: guest_heap_commit goes before them.
+void guest_memory_on_demand(void);
+// Whether that was said: the console, not X360 Mobile, whose kernel has no hook for faults.
+bool guest_memory_is_on_demand(void);
 // Gives memory to these bytes alone, in whichever region they are.
 void guest_heap_commit(uint32_t address, uint32_t bytes);
 // These bytes become 0, without giving memory to the pages that have none: they are 0 once they get it.
 void guest_heap_zero(uint32_t address, uint32_t bytes);
+// The next heap this thread makes takes no block of its parent: guest_heap_low gives it addresses below MEM2, or 0. A heap
+// starts with its object, so guest_heap_low_of gives the one an address there is in; for others, its second argument. That
+// is once it is made: its constructor looks for the heap it is itself in.
+void guest_heap_low_next(const void *thread);
+uint32_t guest_heap_low(const void *thread, uint32_t bytes);
+void guest_heap_low_made(void);
+uint32_t guest_heap_low_of(uint32_t address, uint32_t otherwise);
+// What a part of the sounds' heap that takes these bytes on the Wii U takes here.
+uint32_t guest_sound_heap(uint32_t bytes);
+// How much memory at a time a page there is: 64 KB in the sounds' own range, else 4 KB.
+uint32_t guest_memory_page(uint32_t address);
+// A heap had no room for a block this large, and its user gets none: logged with the heap's name and size.
+void guest_heap_failed(uint32_t heap, uint32_t bytes);
 // Nothing in these bytes is in use: their whole pages can lose their memory when something else needs it.
 void guest_heap_release(uint32_t address, uint32_t bytes);
 // Takes the memory of the whole pages in these bytes, though their block stays in use: nothing will read them again. A
@@ -38,6 +56,8 @@ uint32_t guest_memory_returned(void);
 bool guest_memory_touch(uint32_t address);
 // Whether all of MEM2's or MEM1's part of a range has memory, so that it can be read.
 bool guest_memory_has(uint32_t address, uint32_t bytes);
+// The same, once those of its pages that are in use and weren't touched yet have some too.
+bool guest_memory_give(uint32_t address, uint32_t bytes);
 // Memory is short, or a thread of the game waits for some: the renderer frees what it can make again, then says so.
 bool guest_memory_short(void);
 void guest_memory_trimmed(void);

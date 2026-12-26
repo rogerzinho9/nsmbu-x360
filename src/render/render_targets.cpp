@@ -12,6 +12,7 @@
 #include "gpu_pool.h"
 #include "gpu_upload.h"
 #include "gx2/gx2.h"
+#include "latte_texture.h"
 #include "texture_cache.h"
 #include "xsdk/present.h"
 
@@ -189,6 +190,45 @@ void asked(RenderSurface &surface)
 	surface.carried = true;
 }
 
+uint32_t memory_bytes(const RenderSurface &surface)
+{
+	LatteTextureFormat format;
+	return surface.width * surface.height * (latte_texture_format(surface.format, format) ? format.block_bytes : 4);
+}
+
+// Draws what the game's memory has as the buffer's picture. The common tileset starts so: its CPU loads the tiles, and
+// the GPU draws only the moving ones, each frame, over them.
+bool draw_memory(RenderSurface &surface)
+{
+	constexpr uint32_t RGBA8 = 0x1A, HARDWARE = 0x3F, TILE_MODE_2D_FIRST = 4;
+	if (!surface.from_memory || !surface.pitch || (surface.format & HARDWARE) != RGBA8)
+		return false;
+	surface.from_memory = false;
+	LatteTextureInfo info = {};
+	info.address = surface.address;
+	info.width = surface.width;
+	info.height = surface.height;
+	info.pitch = surface.pitch;
+	info.slices = info.levels = 1;
+	info.format = RGBA8;
+	info.dimension = LATTE_DIMENSION_2D;
+	info.tile_mode = surface.tile_mode;
+	info.swizzle = surface.tile_mode >= TILE_MODE_2D_FIRST ? surface.swizzle : 0;
+	for (uint32_t i = 0; i < 4; i++)
+		info.selects[i] = i;
+	XsdkTexture texture;
+	const bool loaded = texture_cache_load(info, texture);
+	LOG("[x360] buffer %08X, %ux%u, starts as the game's memory has it: %s", surface.address, surface.width, surface.height,
+		loaded ? "drawn" : "NOT DONE");
+	if (!loaded)
+		return false;
+	bind_whole(texture, XSDK_FILTER_LINEAR);
+	draw_quad(g_copy, copy_frag, 0.5f, nullptr);
+	// The frames after draw over it.
+	surface.carried = true;
+	return true;
+}
+
 // Puts the buffer's picture into eDRAM, where it was just given a place.
 void fill_in(RenderSurface &surface, int slot)
 {
@@ -210,10 +250,11 @@ void fill_in(RenderSurface &surface, int slot)
 		if (surface.stored && !surface.cleared) {
 			bind_whole(surface.texture, XSDK_FILTER_POINT);
 			draw_quad(g_copy, copy_frag, 0.5f, nullptr);
-		} else {
+		} else if (surface.cleared || !draw_memory(surface)) {
 			draw_quad(g_fill, fill_frag, 0.5f, surface.clear);
 		}
 	}
+	surface.from_memory = false;
 	surface.dirty = surface.dirty || surface.cleared || !surface.stored;
 	surface.cleared = false;
 }
@@ -228,7 +269,8 @@ void drawn_size(uint32_t width, uint32_t height, uint32_t &drawn_width, uint32_t
 		drawn_width = X360_SCENE_WIDTH;
 		drawn_height = X360_SCENE_HEIGHT;
 	} else if (width == 2048 && height == 512) {
-		// Shadows.
+		// The common tileset, 32 texels a tile then, which is what the screen shows. It is drawn in the middle of the
+		// scene, and at this size has room in eDRAM besides it.
 		drawn_width = 1024;
 		drawn_height = 256;
 	}
@@ -240,6 +282,23 @@ void leave()
 	memset(g_colors, 0, sizeof g_colors);
 	memset(g_left_out, 0, sizeof g_left_out);
 	g_depth = g_depth_left_out = nullptr;
+}
+
+// The CPU may write where a buffer is: the start of a new picture of it, or a texture of the next course.
+void look_at_memory(RenderSurface &surface)
+{
+	if (!texture_cache_written(surface.address, surface.writes))
+		return;
+	const uint64_t contents = texture_cache_sample(surface.address, memory_bytes(surface));
+	if (contents == surface.contents)
+		return;
+	surface.contents = contents;
+	if (targets_slot(&surface) >= 0)
+		leave();
+	forget_resident(&surface);
+	surface.stored = surface.cleared = surface.dirty = surface.lost = false;
+	surface.recipe = 0;
+	surface.from_memory = contents && !surface.depth;
 }
 
 // eDRAM's picture of the buffer goes to its texture. Leaves the targets set as they were only if it is drawn to now.
@@ -350,14 +409,16 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 	});
 	if (found != place.end())
 		(*found)->used = g_frame;
-	if (found == place.begin() && found != place.end())
+	if (found == place.begin() && found != place.end()) {
+		look_at_memory(**found);
 		return found->get();
+	}
 	if (!place.empty()) {
 		// What the last buffer held is written over.
 		RenderSurface &last = *place.front();
 		if (targets_slot(&last) >= 0)
 			leave();
-		last.stored = last.cleared = last.dirty = last.lost = false;
+		last.stored = last.cleared = last.dirty = last.lost = last.from_memory = false;
 		forget_resident(&last);
 	}
 	if (found != place.end()) {
@@ -373,6 +434,10 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 	surface->height = height;
 	surface->format = format;
 	surface->depth = depth;
+	texture_cache_written(address, surface->writes);
+	surface->contents = texture_cache_sample(address, memory_bytes(*surface));
+	// Only the first buffer of a place: another's picture is there else.
+	surface->from_memory = surface->contents && place.empty() && !depth;
 	drawn_size(width, height, surface->drawn_width, surface->drawn_height);
 	uint32_t texture_format = XSDK_FORMAT_D24S8;
 	if (!depth)
@@ -402,8 +467,14 @@ RenderSurface *targets_color(const uint32_t *registers, uint32_t index)
 	const uint32_t pitch = ((size & 0x3FF) + 1) * 8, rows = ((size >> 10 & 0xFFFFF) + 1) * 64 / pitch;
 	static const uint32_t numbers[8] = { 0, 0x200, 0, 0, 0x100, 0x300, 0x400, 0x800 };
 	const uint32_t width = registers[CB_COLOR0_TILE + index] & 0xFFFF, height = registers[CB_COLOR0_FRAG + index];
-	return targets_get(base, width ? width : pitch, height ? height : rows, (info >> 2 & 0x3F) | numbers[info >> 12 & 7],
-		false);
+	RenderSurface *const surface = targets_get(base, width ? width : pitch, height ? height : rows,
+		(info >> 2 & 0x3F) | numbers[info >> 12 & 7], false);
+	if (surface) {
+		surface->pitch = pitch;
+		surface->tile_mode = info >> 8 & 0xF;
+		surface->swizzle = base & 0x700;
+	}
+	return surface;
 }
 
 RenderSurface *targets_depth(const uint32_t *registers)
@@ -423,6 +494,7 @@ RenderSurface *targets_find(uint32_t address)
 	if (found == g_surfaces.end() || found->second.empty())
 		return nullptr;
 	found->second.front()->used = g_frame;
+	look_at_memory(*found->second.front());
 	return found->second.front().get();
 }
 
@@ -571,7 +643,7 @@ bool targets_begin(RenderSurface *const colors[XSDK_COLOR_TARGETS], RenderSurfac
 			RenderSurface &surface = *g_colors[i];
 			const bool there = take_tiles(&surface, tiles[i], tiles[i + 1]);
 			if (whole)
-				surface.cleared = surface.lost = false;
+				surface.cleared = surface.lost = surface.from_memory = false;
 			else if (!there)
 				fill_in(surface, (int)i);
 			surface.dirty = true;

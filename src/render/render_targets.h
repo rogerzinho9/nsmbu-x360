@@ -32,6 +32,13 @@ struct RenderSurface {
 	uint64_t copies_frame;
 	// The last frame that asked for it.
 	uint32_t used;
+	// How the game's memory holds it: texels from a row to the next, 0 while not known, and Latte's tile mode and swizzle.
+	uint32_t pitch, tile_mode, swizzle;
+	// What the game's CPU put in that memory, by a few words of it, and how many of its writes were looked at.
+	uint64_t contents;
+	uint32_t writes;
+	// The picture starts as what is in that memory: nothing was drawn here since the CPU wrote it.
+	bool from_memory;
 	// What the picture was made from, where one draw made it all (latte_draw.cpp); 0 for not known.
 	uint64_t recipe;
 	// The shaders and textures among them. A frame may make such a picture more than once: the last frame that did, which

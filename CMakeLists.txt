@@ -87,8 +87,11 @@ endif()
 add_library(cafe STATIC EXCLUDE_FROM_ALL ${CAFE_SOURCES} ${ZLIB_SOURCES}
 	src/platform/pc_parts.cpp
 	src/platform/save_x360.cpp
+	src/platform/sound_stream.cpp
+	src/platform/sound_stream_host.cpp
 	src/platform/thread_exit_order.cpp
 	src/render/debug_panel.cpp
+	src/render/dxt5.cpp
 	src/render/gpu_pool.cpp
 	src/render/gpu_upload.cpp
 	src/render/latte_draw.cpp
@@ -99,6 +102,7 @@ add_library(cafe STATIC EXCLUDE_FROM_ALL ${CAFE_SOURCES} ${ZLIB_SOURCES}
 	src/render/shader_cache.cpp
 	src/render/shader_pack.cpp
 	src/render/streamed_data.cpp
+	src/render/streamed_data_host.cpp
 	src/render/texture_cache.cpp
 	src/render/vertex_stream.cpp
 	src/render/x360_backend.cpp)

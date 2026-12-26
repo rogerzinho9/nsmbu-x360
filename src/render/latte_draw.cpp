@@ -9,6 +9,7 @@
 #include "core/runtime.h"
 #include "gpu_upload.h"
 #include "latte_state.h"
+#include "latte_texture.h"
 #include "render_targets.h"
 #include "streamed_data.h"
 #include "shader_cache.h"
@@ -321,9 +322,10 @@ void read_constants(const uint32_t *registers, const ShaderProgram &program, flo
 		}
 		case LATTE_CONSTANT_TEXTURE_SIZE:
 		case LATTE_CONSTANT_TEXTURE_SLICES: {
-			const uint32_t *const words = &registers[textures + range.index * WORDS_PER_RESOURCE];
+			const uint32_t *const words = &registers[textures + range.bank * WORDS_PER_RESOURCE];
 			const float width = (float)(((words[0] >> 19 & 0x1FFF) + 1)), height = (float)((words[1] & 0x1FFF) + 1);
-			const float slices = (float)((words[1] >> 13 & 0x1FFF) + 1), levels = (float)((words[5] >> 0 & 0xF) + 1);
+			const float levels = (float)((words[5] & 0xF) + 1);
+			const float slices = (float)latte_kept_slices(words[0] & 7, (uint32_t)width, (uint32_t)height, (words[1] >> 13 & 0x1FFF) + 1);
 			const float size[4] = { width, height, 1 / width, 1 / height }, depth[4] = { 1 / slices, levels, slices, 0 };
 			memcpy(output[0], range.kind == LATTE_CONSTANT_TEXTURE_SIZE ? size : depth, sizeof size);
 			break;
@@ -738,8 +740,8 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 			(unsigned)pixel->facts.interpolators, (unsigned)pixel->facts.color_outputs, (unsigned long long)vertex->code_hash,
 			(unsigned)vertex->facts.interpolators);
 		for (const BoundTexture &bound : textures)
-			LOG("[trace]   texture slot %u: %ux%u", (unsigned)bound.slot, (unsigned)bound.texture.width,
-				(unsigned)bound.texture.height);
+			LOG("[trace]   texture slot %u: %ux%u, format %X at %08X", (unsigned)bound.slot, (unsigned)bound.texture.width,
+				(unsigned)bound.texture.height, (unsigned)bound.texture.format, (unsigned)bound.texture.address);
 	}
 	const bool wide = indices.count > 65536;
 	uint32_t index_buffer = indices.address;

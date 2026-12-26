@@ -26,7 +26,7 @@ REPLACED = {
 }
 
 CONSTANTS = {
-    "kMem2Start": "X360_MEM2_BASE",
+    "kMem2Start": "X360_LOW_HEAPS_BASE",
     "kMem2End": "X360_MEM2_BASE + X360_MEM2_BYTES",
     "kRuntimeStart": "X360_RUNTIME_BASE",
     "kRuntimeEnd": "X360_RUNTIME_BASE + X360_RUNTIME_BYTES",
@@ -57,6 +57,38 @@ EDITS = {
                           (r"    memset\(ptr\(start\), 0, size\);\n",
                            "    guest_heap_commit(start, size);\n    memset(ptr(start), 0, size);\n"),
                           (r"constexpr uint32_t kTextSize = 0x01000000;", "constexpr uint32_t kTextSize = X360_GUEST_TEXT_BYTES;"),
+                          # A place for each of the code's instructions took 11 MB for 84 thousand functions: a table of
+                          # these alone, by their address, has a third of its places taken.
+                          (r"static PpcFunc\* g_text_table;\n",
+                           "struct TextFunc { std::atomic<uint32_t> addr; std::atomic<PpcFunc> fn; };\n"
+                           "static constexpr uint32_t kTextBits = 18, kTextPlaces = 1u << kTextBits;\n"
+                           "static TextFunc* g_text_table;\n"
+                           "static uint32_t g_text_count;\n"
+                           "static inline uint32_t text_place(uint32_t addr) { return ((addr >> 2) * 2654435761u) >> (32 - kTextBits); }\n"),
+                          (r"\(PpcFunc\*\)calloc\(kTextSize / 4, sizeof\(PpcFunc\)\)",
+                           "(TextFunc*)calloc(kTextPlaces, sizeof(TextFunc))"),
+                          (r"        g_text_table\[\(addr - kTextBase\) >> 2\] = fn;\n        return;\n",
+                           "        addr &= ~3u;\n"
+                           "        std::unique_lock lk(g_other_mutex);\n"
+                           "        uint32_t at = text_place(addr);\n"
+                           "        while (const uint32_t there = g_text_table[at].addr.load(std::memory_order_relaxed)) {\n"
+                           "            if (there == addr) break;\n"
+                           "            at = (at + 1) % kTextPlaces;\n"
+                           "        }\n"
+                           "        if (!g_text_table[at].addr.load(std::memory_order_relaxed) && ++g_text_count > kTextPlaces / 2)\n"
+                           '            fatal("more functions than their table holds");\n'
+                           "        g_text_table[at].fn.store(fn, std::memory_order_release);\n"
+                           "        g_text_table[at].addr.store(addr, std::memory_order_release);\n"
+                           "        return;\n"),
+                          (r"    if \(addr - kTextBase < kTextSize\) return g_text_table\[\(addr - kTextBase\) >> 2\];\n",
+                           "    if (addr - kTextBase < kTextSize) {\n"
+                           "        addr &= ~3u;\n"
+                           "        for (uint32_t at = text_place(addr);; at = (at + 1) % kTextPlaces) {\n"
+                           "            const uint32_t there = g_text_table[at].addr.load(std::memory_order_acquire);\n"
+                           "            if (there == addr) return g_text_table[at].fn.load(std::memory_order_relaxed);\n"
+                           "            if (!there) return nullptr;\n"
+                           "        }\n"
+                           "    }\n"),
                           (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n')],
     "src/core/threads.cpp": [(r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "x360_math.h"\n'),
                              (r"\(\(unsigned __int128\)ns \* kTicksPerSec / 1000000000ull\)",
@@ -170,7 +202,7 @@ HLE(gx2, GX2DrawDone) {
 
 EDITS["src/mods/guest_mem.cpp"] = [(r"constexpr uint32_t %s = [^;]+;" % name, "constexpr uint32_t %s = %s;" % (name, value))
                                    for name, value in {
-                                       "kMem2Start": "X360_MEM2_BASE",
+                                       "kMem2Start": "X360_LOW_HEAPS_BASE",
                                        "kMem2End": "X360_MEM2_BASE + X360_MEM2_BYTES",
                                        "kFgStart": "X360_FG_BUCKET_BASE",
                                        "kFgEnd": "X360_FG_BUCKET_BASE + X360_FG_BUCKET_BYTES",
@@ -181,15 +213,24 @@ EDITS["src/mods/guest_mem.cpp"] = [(r"constexpr uint32_t %s = [^;]+;" % name, "c
 EDITS["src/gx2/draw_runs.h"] = [(r"constexpr uint32 kIndexScratchBytes = [^;]+;", "constexpr uint32 kIndexScratchBytes = 1 << 20;")]
 # Saves are in a package, which keeps what is written once it is flushed.
 EDITS["src/hle/fs.cpp"] = [
-    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n#include "save_x360.h"\n'),
-    # The kernel fails a read into pages without memory. In MEM2 they have it by now; elsewhere it comes as it is touched.
+    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n#include "save_x360.h"\n#include "sound_stream.h"\n'),
+    # The sound archive's files, whose sounds stay in them.
+    (r'    FILE\* f = fopen\(hp\.c_str\(\), m\.c_str\(\)\);\n',
+     "    FILE* f = fopen(hp.c_str(), m.c_str());\n    sound_stream_opened(hp, f);\n"),
+    # The kernel fails a read into pages without memory, and a write from them; the game's own touch of them gets them some.
     (r"    if \(host::file_seek\(f, pos, SEEK_SET\) != 0\) return 0;\n    size_t n;\n",
      "    if (host::file_seek(f, pos, SEEK_SET) != 0) return 0;\n"
-     "    if (dst < mem::kMem2Start) guest_heap_commit(dst, size * count);\n    size_t n;\n"),
+     "    if (dst < X360_VIRTUAL_END) guest_heap_commit(dst, size * count);\n    size_t n;\n"),
     (r"    FILE\* f = file\(arg\(c, 5\)\);\n    if \(!f \|\| size == 0\) \{ ret\(c, 0\); return; \}\n    size_t n;\n    \{\n        BlockingScope b;\n\n",
      "    FILE* f = file(arg(c, 5));\n    if (!f || size == 0) { ret(c, 0); return; }\n"
-     "    if (dst < mem::kMem2Start) guest_heap_commit(dst, size * count);\n    size_t n;\n    {\n        BlockingScope b;\n\n"),
+     "    if (dst < X360_VIRTUAL_END) guest_heap_commit(dst, size * count);\n    size_t n;\n    {\n        BlockingScope b;\n\n"),
+    (r"        n = fwrite\(mem::ptr\(src\), ", "        guest_heap_commit(src, size * count);\n        n = fwrite(mem::ptr(src), "),
     (r"HLE\(nn_save, SAVEFlushQuota\) \{ ret\(c, 0\); \}", "HLE(nn_save, SAVEFlushQuota) { save_flush(); ret(c, 0); }")]
+# Both ways to read a file.
+EDITS["src/hle/fs.cpp"] += [
+    (r"n = fread\(mem::ptr\(dst\), 1, \(size_t\)size \* count, f\);(?=\n    \}\n    %s)" % after,
+     "if (!sound_stream_read(f, dst, (size_t)size * count, &n)) n = fread(mem::ptr(dst), 1, (size_t)size * count, f);")
+    for after in (r"return", r"ret\(")]
 EDITS["src/gx2/gx2_core.cpp"] += [
     (r"static void apply_regs\(uint32 first, const uint32\* v, uint32 n\) \{.*?\n\}\n",
      '''static void apply_regs(uint32 first, const uint32* v, uint32 n) {
@@ -227,6 +268,46 @@ EDITS["src/hle/ax.cpp"] = [
 '''),
     (r"    merge_tv\(tv\);\n    merge_drc\(drc\);\n", "    merge_tv(tv);\n    if (g_output.play_drc) merge_drc(drc);\n    else memset(drc, 0, sizeof drc);\n"),
     (r"    int32_t tv_lr\[2\]", "    threads::release_core();\n    int32_t tv_lr[2]"),
+]
+# Samples come from the disc (src/platform/sound_stream.h). A voice whose next ones aren't here yet waits for them.
+EDITS["src/hle/ax.cpp"] += [
+    (r'#include "guest_addr\.h"\n', '#include "guest_addr.h"\n#include "sound_stream.h"\n'),
+    (r"    ChMix tv\[kTvChannels\]\[kBuses\];\n", "    ChMix tv[kTvChannels][kBuses];\n    SoundWindow window;\n"),
+    (r"v\.scale = \*mem::ptr\(off >> 1\);", "v.scale = sound_stream_byte(v.window, off >> 1);"),
+    (r"uint8_t byte = \*mem::ptr\(off >> 1\);", "uint8_t byte = sound_stream_byte(v.window, off >> 1);"),
+    (r"case PCM16: s = \(int16_t\)ld16\(v\.cur_abs \* 2\); break;",
+     """case PCM16: {
+        const int high = sound_stream_byte(v.window, v.cur_abs * 2);
+        s = (int16_t)(high << 8 | sound_stream_byte(v.window, v.cur_abs * 2 + 1));
+        break;
+    }"""),
+    (r"case PCM8: s = \(int8_t\)\*mem::ptr\(v\.cur_abs\) << 8; break;",
+     "case PCM8: s = (int8_t)sound_stream_byte(v.window, v.cur_abs) << 8; break;"),
+    (r"void decode\(Voice& v, float\* out\) \{\n",
+     """// Whether the samples of a voice's next frame are here, asking for those that follow them.
+bool samples_ready(const Voice& v) {
+    constexpr uint32_t kAhead = 16 * 1024;
+    const uint32_t samples = v.filter == FILTER_NONE ? kSamples : ((v.frac + std::min<uint32_t>(v.ratio, 0x80000) * kSamples) >> 16) + 1;
+    // What offsets count: 14 of 16 half bytes are samples of ADPCM.
+    const uint32_t units = v.format == ADPCM ? samples * 8 / 7 + 4 : samples;
+    const auto byte = [&](uint32_t at) { return v.format == ADPCM ? at / 2 : v.format == PCM16 ? at * 2 : at; };
+    const auto span = [&](uint32_t at, uint32_t count) {
+        return sound_stream_ready(byte(at), byte(at + count - 1) - byte(at) + 2);
+    };
+    const uint32_t left = v.cur_abs <= v.end_abs ? v.end_abs - v.cur_abs + 1 : units;
+    bool ready = span(v.cur_abs, std::min(units, left));
+    if (v.loop && v.loop_abs <= v.end_abs) {
+        if (units > left) ready = span(v.loop_abs, std::min(units - left, v.end_abs - v.loop_abs + 1)) && ready;
+        else if (byte(left) < kAhead) sound_stream_prefetch(byte(v.loop_abs));
+    }
+    if (byte(left) > kAhead) sound_stream_prefetch(byte(v.cur_abs) + kAhead);
+    return ready;
+}
+
+void decode(Voice& v, float* out) {
+"""),
+    (r"    float buf\[kSamples\];\n(?=    for \(Voice& v : g_voices\))", "    float buf[kSamples];\n    sound_stream_frame();\n"),
+    (r"        decode\(v, buf\);\n", "        if (!samples_ready(v)) continue;\n        decode(v, buf);\n"),
 ]
 # This project's renderer takes Vulkan's place, so what upstream asks of Vulkan it asks of ours.
 EDITS["src/gfx/renderer.cpp"] = [

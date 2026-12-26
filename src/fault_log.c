@@ -141,4 +141,5 @@ void fault_log_open(void)
 	}
 	const uint32_t address = (uint32_t)(uintptr_t)handler;
 	xsdk_log_write("fault: faults are logged from here on, 0x%08X", (unsigned)set(address, address));
+	guest_memory_on_demand();
 }

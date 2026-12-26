@@ -18,10 +18,6 @@ PATCHES = {
     0x021AF3AC: (180 * MB, 64 * MB),
     0x021AF404: (112 * MB, 20 * MB),
     0x021AF414: (52 * MB, 12 * MB),
-    # SoundHeap, large enough on the Wii U for the whole sound archive, 232 MB, then the archive player's part of it:
-    # sounds are loaded as they are needed and one that doesn't fit isn't played.
-    0x02027468: (0x0F010000, 12 * MB + 0x10000),
-    0x02027554: (240 * MB, 12 * MB),
     # CommentMgr, for players' Miiverse comments, a service that is gone: eleven heaps for the models of the characters
     # who wrote them (the constant is 16 KB more than the size), one more (4 KB less), and the room to receive them in.
     0x0297A6F4: (0x130000, 0x10000),
@@ -35,8 +31,10 @@ PATCHES = {
 
 # Constants earlier versions of this file put there.
 # ActorUnitHeap's 512 parts of 128 KB, one for each actor, were once 112: too few for the world map.
-RESTORED = {0x020095E8: (112, 512)}
-EARLIER = {0x021AF3AC: (44 * MB, 80 * MB, 96 * MB), 0x021AF404: (24 * MB, 32 * MB), 0x021AF414: (32 * MB,)}
+# SoundHeap and the archive player's part of it were once 12 to 78 MB: too few for the music. guest_sound_heap has a say now.
+RESTORED = {0x020095E8: (112, 512), 0x02027468: (12 * MB + 0x10000, 0x0F010000), 0x02027554: (12 * MB, 240 * MB)}
+EARLIER = {0x021AF3AC: (44 * MB, 80 * MB, 96 * MB), 0x021AF404: (24 * MB, 32 * MB), 0x021AF414: (32 * MB,),
+    0x02027468: (72 * MB + 0x10000, 78 * MB + 0x10000), 0x02027554: (72 * MB, 78 * MB)}
 
 # What sead's heaps now do: memory is given to a block's pages as it is handed out (src/guest_memory.c). The address of an
 # instruction: what runs before it, in terms of the registers there. A block of an ExpHeap starts with 16 bytes: the
@@ -50,6 +48,25 @@ SPARSE = "guest_heap_sparse(c, %d);"
 SPARSE_CALLS = [0x029B7ABC, 0x029B948C, 0x029BAB74, 0x02983588, 0x02984A54, 0x029AF75C, 0x02983D10, 0x024EF4D0, 0x024EF550,
     0x024EF5D0, 0x024EF650, 0x024EF6D0, 0x024EF750, 0x024EF7D8, 0x024EF85C, 0x024EF8E4, 0x024EF970, 0x024EF9F8, 0x024EFA80]
 HOOKS = {
+    # SoundHeap's size and its archive player's, as large as there are addresses for.
+    0x0202746C: "r3 = guest_sound_heap(r3);",
+    0x02027558: "r0 = guest_sound_heap(r0);",
+    # CourseSelectCacheMgr's heap and SoundHeap, made at boot and kept, go below MEM2, or above it, and leave its addresses to the
+    # courses. ExpHeap's create, about to ask the parent for the block; then the search for the heap an address is in, which
+    # goes down from the root heap, as a parent holds its children's addresses.
+    0x021AF3D0: "guest_heap_low_next(c);",
+    0x021AF3D4: "guest_heap_low_made();",
+    0x020274A0: "guest_heap_low_next(c);",
+    0x020274A4: "guest_heap_low_made();",
+    0x029B7AB8: "if ((r6 = guest_heap_low(c, r28)) != 0u) goto L_029B7AE8;",
+    0x029BA694: "r3 = guest_heap_low_of(r27, r3);",
+    # A wave's file in a group of sounds, as a player of it looks it up (src/platform/sound_stream.h).
+    0x02A91AC8: "sound_stream_wave(r3);",
+    0x02A91AFC: "sound_stream_wave(r3);",
+    # Where ExpHeap, FrameHeap and UnitHeap give no block, for the log: the heap, and the bytes asked for.
+    0x029B8968: "guest_heap_failed(r27, r28);",
+    0x029B9A1C: "guest_heap_failed(r29, r27);",
+    0x029BAE5C: "guest_heap_failed(r29, 0u);",
     # ExpHeap: a block from the start of a free one, the same aligned, from its end, and the same aligned. What is left
     # of the free one may be too small to be a block; then it is all taken.
     0x029B8174: BLOCK % "r31, r9, r30",
@@ -93,7 +110,7 @@ HOOKS = {
 for call in SPARSE_CALLS:
     HOOKS[call], HOOKS[call + 4] = SPARSE % 1, SPARSE % 0
 HOOK_MARK = "/* tools/memory_patches.py */"
-DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "world_cache.h"))
+DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "platform/sound_stream.h", "world_cache.h"))
 
 
 def add_hooks(text, left):
