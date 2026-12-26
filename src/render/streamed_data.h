@@ -17,6 +17,8 @@ enum { STREAMED_INDICES = 16, STREAMED_TEXTURE = 17, STREAMED_SLOTS = 18 };
 // Reads these bytes from the file and returns where they are, an address the guest's own can stand in for, or 0. They stay
 // there until the next read into the same slot. What the file doesn't have is zero.
 uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes);
+// Nothing needs what was read any more: large slots give their memory back. Kept, all of them took 22 MB.
+void streamed_done();
 // For the log: reads and bytes since the last call.
 void streamed_log_use();
 

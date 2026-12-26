@@ -46,6 +46,9 @@ o Wii U, como o cache do mapa (180 para 64 MB) e o heap de som (240 para 12 MB).
 dá memória a uma página quando um heap entrega o bloco e a retoma quando falta. Os 288 MB são uma meta: acima deles o jogo
 continua, e o log avisa.
 
+**Texturas pequenas dividem páginas.** O kernel dá no mínimo 64 KB por alocação, e o mapa tem mais de 350 texturas de uns 3 KB:
+sozinhas, ocupavam 22 MB. `gpu_pool.cpp` divide cada página em blocos de 4 KB, o alinhamento que a GPU pede.
+
 **Uma textura não fica duas vezes na memória.** Depois de alguns quadros de uso, a cópia do jogo de uma textura comprimida
 devolve a memória e só a da GPU fica (`texture_cache.cpp`, `guest_memory_take`).
 

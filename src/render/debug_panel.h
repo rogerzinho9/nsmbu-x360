@@ -14,6 +14,39 @@ extern DebugCounts g_debug_counts;
 // Nanoseconds the render thread spent with nothing to do until the game sent more (tools/stage.py adds to it).
 extern uint64_t g_debug_waited_for_game;
 
+// Where the renderer's time goes, in timebase ticks. A stage takes what passed since the one before it ended.
+enum DebugStage {
+	STAGE_COMMANDS,
+	STAGE_SHADERS,
+	STAGE_INDICES,
+	STAGE_TEXTURES,
+	STAGE_TARGETS,
+	STAGE_VERTICES,
+	STAGE_DRAW,
+	STAGE_SHOW,
+	STAGE_COUNT
+};
+extern uint64_t g_debug_stages[STAGE_COUNT], g_debug_stage_began;
+// Parts of the stages: waiting for the GPU, and for the disk.
+extern uint64_t g_debug_gpu_waits, g_debug_reads;
+
+inline uint64_t debug_ticks() { return __builtin_ppc_get_timebase(); }
+
+inline void debug_stage(DebugStage stage)
+{
+	const uint64_t now = debug_ticks();
+	g_debug_stages[stage] += now - g_debug_stage_began;
+	g_debug_stage_began = now;
+}
+
+// Adds the time till the end of the block.
+struct DebugTimer {
+	uint64_t &total;
+	uint64_t began = debug_ticks();
+	explicit DebugTimer(uint64_t &to) : total(to) {}
+	~DebugTimer() { total += debug_ticks() - began; }
+};
+
 // Once the GPU is open. Without memory for the font there is no panel.
 void debug_panel_open();
 // Over the finished picture, before it is resolved; true if it drew, and so changed the GPU's state.

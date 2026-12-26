@@ -1,5 +1,6 @@
 #include <bit>
 
+#include "gpu_pool.h"
 #include "latte_texture.h"
 #include "xsdk/gpu.h"
 
@@ -48,7 +49,7 @@ void halve(std::vector<uint8_t> &rows)
 
 }
 
-NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest_base, XsdkTexture &texture)
+NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest_base, XsdkTexture &texture, uint32_t first)
 {
 	LatteTextureFormat format;
 	const bool cube = info.dimension == LATTE_DIMENSION_CUBE;
@@ -58,31 +59,31 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 	const uint32_t slices = cube ? (uint32_t)XSDK_CUBE_FACES : deep ? info.slices : 1;
 	// Latte may name more levels than there are down to 1 by 1.
 	const uint32_t most = std::bit_width(info.width > info.height ? info.width : info.height);
-	const uint32_t levels = !info.mip_address || deep ? 1 : info.levels < most ? info.levels : most;
+	const uint32_t levels = (!info.mip_address || deep ? 1 : info.levels < most ? info.levels : most) - first;
+	const uint32_t base_width = info.width >> first, base_height = info.height >> first;
 	NTSTATUS status;
 	if (cube)
 		status = xsdk_texture_init_cube(&texture, format.xsdk_format, info.width, levels);
 	else if (deep)
 		status = xsdk_texture_init_3d(&texture, format.xsdk_format, info.width, info.height, slices);
 	else
-		status = xsdk_texture_init(&texture, format.xsdk_format, info.width, info.height, levels, true);
+		status = xsdk_texture_init(&texture, format.xsdk_format, base_width, base_height, levels, true);
 	if (!NT_SUCCESS(status))
 		return status;
-	volatile uint32_t *const texels = xsdk_gpu_alloc(texture.size_bytes);
-	if (!texels)
-		return STATUS_NO_MEMORY;
-	xsdk_texture_attach(&texture, texels);
+	status = gpu_pool_attach(texture);
+	if (!NT_SUCCESS(status))
+		return status;
 	std::vector<uint8_t> rows;
 	for (uint32_t level = 0; level < levels; level++) {
-		uint32_t width = info.width >> level ? info.width >> level : 1;
-		uint32_t height = info.height >> level ? info.height >> level : 1;
+		uint32_t width = base_width >> level ? base_width >> level : 1;
+		uint32_t height = base_height >> level ? base_height >> level : 1;
 		if (format.blocks) {
 			width = (width + 3) / 4;
 			height = (height + 3) / 4;
 		}
 		for (uint32_t slice = 0; slice < slices; slice++) {
-			if (!latte_texture_decode(info, level, slice, guest_base, rows)) {
-				xsdk_texture_free(&texture);
+			if (!latte_texture_decode(info, first + level, slice, guest_base, rows)) {
+				gpu_pool_free(texture);
 				return STATUS_NOT_SUPPORTED;
 			}
 			if (format.halved)

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/runtime.h"
+#include "gpu_pool.h"
 #include "gpu_upload.h"
 #include "guest_memory.h"
 #include "latte_shader.h"
@@ -26,6 +27,8 @@ constexpr uint32_t FRAMES_PER_SWEEP = 64, FRAMES_UNUSED = 600, FRAMES_UNUSED_SHO
 // How long until one there was no memory for is tried again.
 constexpr uint32_t FRAMES_TO_RETRY = 30;
 constexpr uint32_t TILE_ROWS = 32, BLOCK_SIDE = 4, STREAMED_ALIGNMENT = 0x2000;
+// A world map's texture this large is made half the size: the picture is 1024 wide, and it is read from a slow disk.
+constexpr uint32_t STREAMED_LARGE = 1024, GUEST_SWIZZLE_BITS = 0x700;
 constexpr uint32_t STAND_IN_SIZE = 4, SOLIDS_MOST = 64;
 
 struct Cached {
@@ -153,7 +156,7 @@ void free_retired()
 	std::erase_if(g_retired, [](std::pair<XsdkTexture, uint64_t> &item) {
 		if (item.second + GPU_UPLOAD_FRAMES > gpu_upload_frame())
 			return false;
-		xsdk_texture_free(&item.first);
+		gpu_pool_free(item.first);
 		return true;
 	});
 }
@@ -166,7 +169,7 @@ void free_unused(uint64_t frames)
 		const bool gone = cached.taken && !guest_memory_taken(it->first.address, cached.bytes);
 		if (cached.made && (gone || !cached.taken) &&
 			cached.used + (gone ? GPU_UPLOAD_FRAMES + 1 : frames) <= gpu_upload_frame()) {
-			xsdk_texture_free(&it->second.texture);
+			gpu_pool_free(it->second.texture);
 			it = g_textures.erase(it);
 			g_changes++;
 		} else {
@@ -199,11 +202,9 @@ XsdkTexture stand_in(uint8_t dimension)
 			xsdk_texture_init_3d(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, STAND_IN_SIZE, 1);
 		else
 			xsdk_texture_init_cube(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, 1);
-		volatile uint32_t *const texels = xsdk_gpu_alloc(texture.size_bytes);
-		if (texels) {
+		if (NT_SUCCESS(gpu_pool_attach(texture))) {
 			for (uint32_t i = 0; i < texture.size_bytes / 4; i++)
-				texels[i] = 0xFFFFFFFF;
-			xsdk_texture_attach(&texture, texels);
+				texture.texels[i] = 0xFFFFFFFF;
 			xsdk_gpu_invalidate(texture.address, texture.size_bytes);
 		}
 	}
@@ -228,12 +229,10 @@ bool solid(const float value[4], XsdkTexture &texture)
 	if (made.size() >= SOLIDS_MOST)
 		return false;
 	xsdk_texture_init(&texture, XSDK_FORMAT_A8R8G8B8, STAND_IN_SIZE, STAND_IN_SIZE, 1, true);
-	volatile uint32_t *const texels = xsdk_gpu_alloc(texture.size_bytes);
-	if (!texels)
+	if (!NT_SUCCESS(gpu_pool_attach(texture)))
 		return false;
 	for (uint32_t i = 0; i < texture.size_bytes / 4; i++)
-		texels[i] = argb;
-	xsdk_texture_attach(&texture, texels);
+		texture.texels[i] = argb;
 	xsdk_gpu_invalidate(texture.address, texture.size_bytes);
 	made.emplace(argb, texture);
 	return true;
@@ -242,25 +241,34 @@ bool solid(const float value[4], XsdkTexture &texture)
 bool make(const LatteTextureInfo &info, Cached &cached)
 {
 	const uint8_t *guest = (const uint8_t *)mem::ptr(0);
+	uint32_t first = 0;
 	if (streamed(info.address)) {
 		// Its smaller levels come right after the first in the file. A level is made of whole tiles of 32 rows, and all the
 		// smaller ones take no more than the first.
 		LatteTextureInfo whole = info;
 		whole.height = (info.height + TILE_ROWS * BLOCK_SIDE - 1) & ~(TILE_ROWS * BLOCK_SIDE - 1);
-		const uint32_t bytes = base_bytes(whole) * 2 + STREAMED_ALIGNMENT;
-		const uint32_t read = streamed_read(STREAMED_TEXTURE, info.address, bytes);
+		first = info.dimension == LATTE_DIMENSION_2D && info.levels > 1 && streamed(info.mip_address) &&
+			std::max(info.width, info.height) >= STREAMED_LARGE;
+		const uint32_t from = first ? info.mip_address & ~GUEST_SWIZZLE_BITS : info.address;
+		const uint32_t read = streamed_read(STREAMED_TEXTURE, from, base_bytes(whole) * (first ? 1 : 2) + STREAMED_ALIGNMENT);
 		if (!read)
 			return false;
-		guest = (const uint8_t *)(uintptr_t)(read - info.address);
+		guest = (const uint8_t *)(uintptr_t)(read - from);
 	}
 	cached.retry = 0;
-	NTSTATUS status = latte_texture_create(info, guest, cached.texture);
+	NTSTATUS status = latte_texture_create(info, guest, cached.texture, first);
 	if (status == STATUS_NO_MEMORY) {
 		free_unused(GPU_UPLOAD_FRAMES + 1);
-		status = latte_texture_create(info, guest, cached.texture);
+		status = latte_texture_create(info, guest, cached.texture, first);
 	}
-	if (NT_SUCCESS(status))
+	streamed_done();
+	if (NT_SUCCESS(status)) {
+		constexpr uint32_t LARGE_BYTES = 4 << 20;
+		if (cached.texture.size_bytes >= LARGE_BYTES)
+			LOG("[x360] texture %08X takes %u KB: %ux%ux%u, format %X, %u levels", info.address, cached.texture.size_bytes >> 10,
+				info.width, info.height, info.slices, info.format, info.levels);
 		return true;
+	}
 	if (status == STATUS_NO_MEMORY)
 		cached.retry = gpu_upload_frame() + FRAMES_TO_RETRY;
 	static uint32_t logged;
@@ -336,6 +344,12 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 		g_textures.erase(old);
 		g_changes++;
 	}
+	if (info.address < X360_MEM2_BASE && !guest_memory_has(info.address, base_bytes(info))) {
+		// A place for buffers to draw to where none is, as nothing was drawn or there was no memory for it.
+		static const float nothing[4] = {};
+		XsdkTexture texture;
+		return dimension == LATTE_TEXTURE_2D && solid(nothing, texture) ? texture : stand_in(dimension);
+	}
 	if (!guest_memory_has(info.address, base_bytes(info)) || (info.mip_address && !guest_memory_has(info.mip_address, 1))) {
 		static uint32_t logged;
 		if (logged++ < 30)
@@ -372,6 +386,8 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 	cached.used = gpu_upload_frame();
 	return result(cached);
 }
+
+void texture_cache_make_room() { free_unused(GPU_UPLOAD_FRAMES + 1); }
 
 void texture_cache_trim(bool memory_short)
 {
@@ -419,4 +435,5 @@ void texture_cache_log_use()
 	LOG("[x360] textures: %u KB for the GPU; the game's own copies: %u let go (%u KB), %u not compressed (%u KB), %u small (%u KB), "
 		"%u drawn too little (%u KB)", gpu >> 10, counts[0], kinds[0] >> 10, counts[1], kinds[1] >> 10, counts[2], kinds[2] >> 10,
 		counts[3], kinds[3] >> 10);
+	LOG("[x360] small textures share %u KB, of which they have %u KB", gpu_pool_bytes() >> 10, gpu_pool_used() >> 10);
 }

@@ -125,6 +125,8 @@ void copy_surface(
 		// The light maps are drawn from two tables the game's CPU makes as it starts, and has the GPU tile.
 		const LatteSurface made = guest_surface(source), tiled = guest_surface(target);
 		const uint32_t bytes = ld32(target + SURFACE_BYTES);
+		if (tiled.address < X360_MEM2_BASE)
+			guest_heap_commit(tiled.address, bytes);
 		if (guest_memory_has(made.address, ld32(source + SURFACE_BYTES)) && guest_memory_has(tiled.address, bytes) &&
 			latte_surface_copy(made, tiled, (uint8_t *)mem::ptr(0))) {
 			texture_cache_invalidate(tiled.address, bytes);
@@ -178,6 +180,7 @@ void report()
 void swap()
 {
 	// The game's next frame waits for this count. All of this one is read by now, so it needn't wait for the GPU too.
+	debug_stage(STAGE_COMMANDS);
 	const uint64_t frame = ++g_frames;
 	const auto begin = std::chrono::steady_clock::now();
 	targets_present(g_shown ? targets_find(g_shown) : nullptr);
@@ -189,6 +192,7 @@ void swap()
 	targets_trim();
 	guest_memory_trimmed();
 	render::note_host_present();
+	debug_stage(STAGE_SHOW);
 	if (frame == 1 || frame % kFramesPerReport == 0)
 		report();
 #if X360_TRACE_FRAME

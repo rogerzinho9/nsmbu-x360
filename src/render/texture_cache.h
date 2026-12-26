@@ -15,6 +15,8 @@ void texture_cache_invalidate(uint32_t address, uint32_t bytes);
 
 // Frees what no draw has read for a while, sooner if memory is short. Between frames, also in those that draw nothing.
 void texture_cache_trim(bool memory_short);
+// At once, for memory something can't do without: textures that no frame the GPU may still be at has drawn.
+void texture_cache_make_room();
 // What the textures take of the GPU's memory.
 uint64_t texture_cache_bytes();
 // Logs what the textures take, and how much of the game's own copies was let go.

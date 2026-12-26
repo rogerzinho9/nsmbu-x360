@@ -3,9 +3,9 @@
 Camada de Xbox 360 para o [nsmbu-recomp](https://github.com/nsmbu-recomp/nsmbu-recomp): o recompilador e o runtime vêm de lá, e aqui fica só o que é
 do console. O alvo é um 360 com RGH ou JTAG.
 
-**Estado:** num Xbox 360 o jogo já passou por título, menus e abertura: 60 fps no título e 38 a 39 na abertura. Caiu por falta
-de memória ao carregar o mapa-múndi; o conserto ainda não foi testado no console. No X360 Mobile (Android) ele chega ao mapa,
-a cerca de 15 fps. Nenhuma fase foi testada.
+**Estado:** num Xbox 360 o jogo passa por título, menus e abertura, a 60 fps no título e entre 28 e 60 na abertura, e já desenhou
+o mapa-múndi. Ali a memória acabou: os modelos passaram a ser relidos do disco a cada quadro, o mapa ficou entre 1 e 6 fps e,
+minutos depois, o jogo caiu. O conserto ainda não foi testado no console. Nenhuma fase foi testada.
 
 Este projeto não contém código nem dados do jogo. Use a sua própria cópia. O `nsmbu_game.xex` contém o código
 recompilado dela e o `shaders.bin`, os shaders dela, portanto não os distribua.
@@ -17,7 +17,8 @@ Apertar os dois analógicos juntos troca entre painel inteiro, só FPS e nada. A
 `default.log`, ao lado do `.xex`.
 
 O tempo do quadro se divide em `render` (CPU montando os comandos), `GPU/tela` (espera pela GPU e pela TV) e `espera o jogo`
-(o renderer parado até a lógica do jogo mandar mais). O maior dos três é o gargalo.
+(o renderer parado até a lógica do jogo mandar mais). O maior dos três é o gargalo. As duas linhas seguintes dividem o
+`render` em etapas; `espera GPU` e `disco` já estão contados dentro delas.
 
 ## O que é preciso ao lado
 

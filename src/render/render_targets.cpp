@@ -9,8 +9,10 @@
 
 #include "cafe_shaders.h"
 #include "core/runtime.h"
+#include "gpu_pool.h"
 #include "gpu_upload.h"
 #include "gx2/gx2.h"
+#include "texture_cache.h"
 #include "xsdk/present.h"
 
 namespace {
@@ -323,7 +325,7 @@ void targets_trim()
 			if (surface->used + FRAMES_UNUSED > g_frame || targets_slot(surface.get()) >= 0)
 				return false;
 			forget_resident(surface.get());
-			xsdk_texture_free(&surface->texture);
+			gpu_pool_free(surface->texture);
 			// Nobody may go on with what was found before.
 			g_made++;
 			return true;
@@ -375,8 +377,14 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 	uint32_t texture_format = XSDK_FORMAT_D24S8;
 	if (!depth)
 		surface->target_format = target_format(format, texture_format);
-	const NTSTATUS status = xsdk_texture_create(&surface->texture, texture_format, surface->drawn_width,
-		surface->drawn_height, 1, true);
+	NTSTATUS status = xsdk_texture_init(&surface->texture, texture_format, surface->drawn_width, surface->drawn_height, 1, true);
+	if (NT_SUCCESS(status)) {
+		status = gpu_pool_attach(surface->texture);
+		if (!NT_SUCCESS(status)) {
+			texture_cache_make_room();
+			status = gpu_pool_attach(surface->texture);
+		}
+	}
 	LOG("[x360] %s buffer %08X, %ux%u, format %X: %s", depth ? "depth" : "colour", address, width, height, format,
 		NT_SUCCESS(status) ? "made" : "NO MEMORY");
 	if (!NT_SUCCESS(status))

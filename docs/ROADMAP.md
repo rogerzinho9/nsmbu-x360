@@ -64,12 +64,15 @@ carregados vem antes de qualquer outro estágio.
 - [ ] Mapa: no X360 Mobile, 62 a 65 ms por quadro no melhor caso; eram 105. O limite agora é a CPU do renderer
 - [x] Abrir no console (2026-12-26): título, menus e abertura. A queda no boot era a MEM1 só reservada, sem memória; o
       emulador deixa passar, o console não
-- [x] Com memória livre, no console: 60 fps no título e 38 a 39 na abertura; o mapa ainda não foi visto lá
-- [ ] Caber na memória do console. Ele caiu ao carregar o mapa, com 0 MB livres, e cada quadro sem memória levava 80 a 200 ms.
-      Causas: ao criar as camadas de blocos o jogo zera todas, o que dava memória a 44,5 MB nunca usados
-      (`guest_heap_zero` agora pula); texturas e vértices da tela anterior só eram soltos quando algo era desenhado; e uma
-      textura sem memória nunca era refeita. O livre que o emulador mostra não conta a MEM2, então só o console confirma.
-      O runtime e o foreground bucket (16 MB) usam 1,5 MB, e telas sem uso são soltas: o mapa deve deixar uns 15 MB livres
+- [x] Com memória livre, no console: 60 fps no título e 28 a 60 na abertura, uns 75 µs de `render` por desenho
+- [x] Mapa desenhado no console (2026-12-26), a 6 fps no melhor momento e a 1 depois, sem memória livre
+- [ ] Caber na memória do console. O mapa zerou a memória livre e caiu: um buffer de 1280x720 não pôde ser refeito, e o lugar
+      dele na MEM1 foi lido como textura. O que ocupava memória sem necessidade: 64 KB para cada uma de 354 texturas pequenas;
+      o SPIR-V de cada shader já compilado (7 MB; `vetor = {}` não devolve a memória); e os blocos lidos do arquivo do mapa,
+      que ficavam no maior tamanho já visto. Agora também: o que não cabe não é relido a cada quadro, texturas do mapa de
+      1024 ou mais usam metade do tamanho, e os 26 shaders que o console compilava na hora entraram no pacote
+- [ ] Dar memória a uma página da MEM2 só no primeiro acesso: no mapa, 61 dos 287 MB em uso são páginas só com zeros. O
+      emulador não falha nesses acessos, então só dá para testar no console
 - [ ] `lfs`/`stfs` em endereço desalinhado também só para no console. `src/fault_log.c` conserta na hora e registra
       `put right`; se aparecer no log, corrigir na origem
 - [ ] Medir no console e atacar o maior custo primeiro

@@ -433,6 +433,8 @@ struct Kept {
 	VertexStreams streams;
 	std::vector<Source> sources;
 	uint64_t contents, sampled, checked, used;
+	// There was no room for vertices from the file: till when they aren't read again, as that takes longer than a frame.
+	uint64_t retry;
 	uint32_t same;
 	// The parts its streams are in, a bit each; 0 while it isn't kept.
 	uint64_t parts;
@@ -720,6 +722,7 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 		kept.contents = 0;
 		kept.parts = 0;
 		kept.used = 0;
+		kept.retry = 0;
 	}
 	if (kept.parts) {
 		const bool check = kept.checked + FRAMES_PER_CHECK <= frame;
@@ -737,6 +740,8 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 		kept.parts = 0;
 		kept.same = 0;
 	}
+	if (!fixed.empty() && kept.retry > frame)
+		return false;
 	for (const Fixed &item : fixed) {
 		const uint32_t read = streamed_read(item.buffer, g_read_from[item.buffer] + item.begin, item.bytes);
 		if (!read)
@@ -754,6 +759,7 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 		g_parts_taken = 0;
 		const bool made = copy_streams(registers, attributes, inputs, range, instance, kept.streams);
 		g_take = gpu_upload_take;
+		streamed_done();
 		if (made) {
 			kept.parts = g_parts_taken;
 			kept.sources = sources;
@@ -764,7 +770,13 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 			return true;
 		}
 		kept.same = 0;
+		if (!fixed.empty()) {
+			kept.retry = frame + NO_MEMORY_FRAMES;
+			return false;
+		}
 	}
 	streams = &copied;
-	return copy_streams(registers, attributes, inputs, range, instance, copied);
+	const bool made = copy_streams(registers, attributes, inputs, range, instance, copied);
+	streamed_done();
+	return made;
 }

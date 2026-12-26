@@ -181,6 +181,8 @@ struct KeptIndices {
 	Indices indices;
 	KeptPlace place;
 	uint64_t contents, sampled, checked;
+	// There was no room for indices from the file: till when they aren't read again.
+	uint64_t retry;
 	uint32_t same;
 	bool made;
 };
@@ -232,8 +234,12 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 		kept.made = false;
 		kept.same = 0;
 	}
+	if (fixed && kept.retry > frame)
+		return false;
 	const uint32_t from = fixed ? streamed_read(STREAMED_INDICES, address, bytes) : address;
-	if (!from || !make_indices(registers, primitive, count, type, from, indices))
+	const bool read = from && make_indices(registers, primitive, count, type, from, indices);
+	streamed_done();
+	if (!read)
 		return false;
 	indices.total = (uint32_t)indices.values.size();
 	const uint64_t contents = fixed ? 0 : kept_hash(address, bytes, true);
@@ -243,8 +249,11 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 		return true;
 	const bool wide = indices.count > 65536;
 	const GpuUpload memory = kept_take(indices.total * (wide ? 4 : 2) + 2, kept.place);
-	if (!memory.words)
-		return true;
+	if (!memory.words) {
+		// Reading them again each frame would take longer than one.
+		kept.retry = frame + FRAMES_PER_CHECK;
+		return !fixed;
+	}
 	indices.address = write_indices(indices, wide, memory);
 	kept.indices.xenos_primitive = indices.xenos_primitive;
 	kept.indices.first = indices.first;
@@ -633,6 +642,10 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	// Only the television's picture is shown.
 	if ((registers[CB_COLOR0_TILE] & 0xFFFF) == GAMEPAD_WIDTH && registers[CB_COLOR0_FRAG] == GAMEPAD_HEIGHT)
 		return;
+	debug_stage(STAGE_COMMANDS);
+	struct Rest {
+		~Rest() { debug_stage(STAGE_DRAW); }
+	} rest;
 	D3D9RenderStates states;
 	const uint32_t needs = latte_to_d3d9_states(registers, &states);
 	if (needs & LATTE_CULLS_ALL)
@@ -657,6 +670,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	if (screen_pass(registers, pixel->code_hash))
 		return;
 
+	debug_stage(STAGE_SHADERS);
 	static Indices indices;
 	if (!find_indices(registers, primitive, count, index_type, index_address, indices)) {
 		g_totals.odd_primitive++;
@@ -669,11 +683,13 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 		return;
 	}
 
+	debug_stage(STAGE_INDICES);
 	static std::vector<BoundTexture> textures;
 	textures.clear();
 	// These may leave eDRAM, so the targets come after.
 	find_textures(registers, *pixel, textures);
 	find_textures(registers, *vertex, textures);
+	debug_stage(STAGE_TEXTURES);
 	const uint64_t kind = recipe_kind(registers, *pixel, *vertex, textures, count);
 	RenderSurface *const kept = kind ? targets_color(registers, 0) : nullptr;
 	const bool waits = kept && light_can_wait(*kept, kind);
@@ -690,6 +706,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 		return;
 	}
 
+	debug_stage(STAGE_TARGETS);
 	for (uint32_t i = 0; i < XSDK_COLOR_TARGETS; i++)
 		states.values[d3d9_color_write_state(i)] = mask >> i * 4 & 0xF;
 	if (!targets_have_depth())
@@ -745,6 +762,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 			return;
 		}
 		const VertexStreams &streams = *made;
+		debug_stage(STAGE_VERTICES);
 		if (g_trace && instance == 0) {
 			for (const VertexAttribute &attribute : attributes)
 				LOG("[trace]   attribute %u: buffer %u, format %X, offset %u, endian %u", attribute.semantic, attribute.buffer,

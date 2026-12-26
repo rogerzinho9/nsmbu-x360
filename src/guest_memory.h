@@ -36,7 +36,7 @@ uint32_t guest_memory_returned(void);
 // For a fault at an address: true if it is a region only reserved, without memory there, which now has
 // some, all 0, or if it had some already.
 bool guest_memory_touch(uint32_t address);
-// Whether all of MEM2's part of a range has memory, so that it can be read.
+// Whether all of MEM2's or MEM1's part of a range has memory, so that it can be read.
 bool guest_memory_has(uint32_t address, uint32_t bytes);
 // Memory is short, or a thread of the game waits for some: the renderer frees what it can make again, then says so.
 bool guest_memory_short(void);

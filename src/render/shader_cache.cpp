@@ -152,6 +152,9 @@ void log_code(const LatteShaderKey &key, const uint32_t *header, const uint8_t *
 	log("code", (const uint32_t *)code, bytes / 4);
 }
 
+// words = {} would keep the memory: hundreds of shaders' SPIR-V took megabytes.
+void release(std::vector<uint32_t> &words) { std::vector<uint32_t>().swap(words); }
+
 // whole: with its branches, whatever decides them.
 std::string make(ShaderProgram &program, LatteShaderKey key, bool whole, const uint32_t *header, const uint8_t *code,
 	uint32_t bytes, uint64_t code_hash)
@@ -161,7 +164,7 @@ std::string make(ShaderProgram &program, LatteShaderKey key, bool whole, const u
 		return "translating: " + program.facts.error;
 	if (!key.pixel && !whole && key.fixed.empty() && !program.facts.branch_constants.empty()) {
 		program.waits = program.usable = true;
-		program.facts.spirv = {};
+		release(program.facts.spirv);
 		return {};
 	}
 	CompiledShader compiled;
@@ -179,7 +182,7 @@ std::string make(ShaderProgram &program, LatteShaderKey key, bool whole, const u
 		log_variant(key, code_hash);
 		compiled = shader_compile(key, header, code, bytes, program.facts, false, why, sizeof why);
 	}
-	program.facts.spirv = {};
+	release(program.facts.spirv);
 	if (compiled.failed)
 		return std::string("compiling: ") + why;
 	read_result(program, compiled);

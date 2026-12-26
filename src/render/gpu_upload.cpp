@@ -1,6 +1,7 @@
 #include "gpu_upload.h"
 
 #include "core/runtime.h"
+#include "debug_panel.h"
 #include "xsdk/gpu.h"
 
 namespace {
@@ -25,6 +26,7 @@ uint64_t g_frame;
 
 void wait(uint32_t fence)
 {
+	const DebugTimer timer(g_debug_gpu_waits);
 	if (!NT_SUCCESS(xsdk_gpu_wait(fence, TIMEOUT_MS)))
 		LOG("[x360] the GPU didn't finish in %u ms", (unsigned)TIMEOUT_MS);
 }

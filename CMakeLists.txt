@@ -89,6 +89,7 @@ add_library(cafe STATIC EXCLUDE_FROM_ALL ${CAFE_SOURCES} ${ZLIB_SOURCES}
 	src/platform/save_x360.cpp
 	src/platform/thread_exit_order.cpp
 	src/render/debug_panel.cpp
+	src/render/gpu_pool.cpp
 	src/render/gpu_upload.cpp
 	src/render/latte_draw.cpp
 	src/render/latte_shader.cpp

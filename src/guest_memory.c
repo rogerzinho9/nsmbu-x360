@@ -110,7 +110,7 @@ static uint32_t now_ms(void)
 }
 
 // What the renderer keeps to draw faster it can let go of, at the end of a frame of its own.
-enum { LOW_KB = 12 << 10, ROOM_KB = 4 << 10, WAIT_MS = 10, WAITS_MOST = 30, REST_MS = 2000, IDLE_LEAST = 256 };
+enum { LOW_KB = 8 << 10, ROOM_KB = 4 << 10, WAIT_MS = 10, WAITS_MOST = 30, REST_MS = 2000, IDLE_LEAST = 256 };
 static volatile uint32_t room_asked;
 
 // The memory of the pages no block uses, if they are at least this many.
@@ -317,6 +317,13 @@ void guest_heap_block(const void *thread, uint32_t address, uint32_t header, uin
 
 bool guest_memory_has(uint32_t address, uint32_t bytes)
 {
+	if (address >= X360_MEM1_BASE && address < X360_MEM1_BASE + X360_MEM1_BYTES && bytes) {
+		const uint32_t most = X360_MEM1_BASE + X360_MEM1_BYTES - address, last = address + (bytes < most ? bytes : most) - 1;
+		for (uint32_t part = (address - X360_MEM1_BASE) / PART_BYTES; part <= (last - X360_MEM1_BASE) / PART_BYTES; part++)
+			if (!mem1_parts[part])
+				return false;
+		return true;
+	}
 	if (address < X360_MEM2_BASE || address >= X360_MEM2_BASE + X360_MEM2_BYTES || !bytes)
 		return true;
 	const uint32_t end = page_of(address + bytes - 1);

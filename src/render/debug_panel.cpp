@@ -16,6 +16,8 @@
 
 DebugCounts g_debug_counts;
 uint64_t g_debug_waited_for_game;
+uint64_t g_debug_stages[STAGE_COUNT], g_debug_stage_began;
+uint64_t g_debug_gpu_waits, g_debug_reads;
 
 namespace {
 
@@ -23,6 +25,7 @@ enum Shown { WHOLE, ONE_LINE, NOTHING, SHOWN_COUNT };
 // A television may cut a twentieth of the picture off at each side.
 constexpr int32_t LEFT = 64, TOP = 36;
 constexpr uint32_t WHITE = 0xFFFFFFFF, GREEN = 0xFF60FF60, YELLOW = 0xFFFFE040, RED = 0xFFFF6050, SHADOW = 0xFF000000;
+constexpr double TICKS_PER_MS = 50000;
 constexpr uint64_t NANOSECONDS = 1000000000, WINDOW = NANOSECONDS / 2;
 // How many windows go by from a line in the log to the next.
 constexpr uint32_t WINDOWS_PER_LOG = 10;
@@ -30,13 +33,14 @@ constexpr uint16_t BOTH_STICKS = INPUT_GAMEPAD_LEFT_THUMB | INPUT_GAMEPAD_RIGHT_
 
 bool g_open;
 uint32_t g_shown = WHOLE;
-char g_first[64], g_rest[640];
+char g_first[64], g_rest[768];
 uint32_t g_color = WHITE;
 
 // Of the window being measured.
 uint64_t g_window_began, g_last_frame, g_longest, g_shortest, g_present, g_waited_before;
 uint32_t g_frames, g_windows;
 DebugCounts g_counts_before;
+uint64_t g_stages_before[STAGE_COUNT], g_gpu_waits_before, g_reads_before;
 
 uint64_t now()
 {
@@ -72,6 +76,10 @@ void write_lines(uint64_t spent)
 	const auto each = [&](uint32_t DebugCounts::*count) {
 		return (unsigned)((g_debug_counts.*count - g_counts_before.*count) / g_frames);
 	};
+	const auto ticks = [&](uint64_t total, uint64_t before) {
+		return (double)(total - before) / TICKS_PER_MS / frames;
+	};
+	const auto stage = [&](DebugStage which) { return ticks(g_debug_stages[which], g_stages_before[which]); };
 	const GuestMemoryUse memory = guest_memory_use();
 	const ShaderCounts shaders = shader_cache_counts();
 	snprintf(g_first, sizeof g_first, "FPS %.1f   %.1f ms", 1000 / ms, ms);
@@ -79,12 +87,17 @@ void write_lines(uint64_t spent)
 	snprintf(g_rest, sizeof g_rest,
 		"min %.1f  max %.1f ms\n"
 		"render %.1f  GPU/tela %.1f  espera o jogo %.1f ms\n"
+		"comandos %.1f  shaders %.1f  texturas %.1f  telas %.1f\n"
+		"vertices %.1f  desenho %.1f  espera GPU %.1f  disco %.1f\n"
 		"desenhos %u  poupados %u  passagens %u\n"
 		"vertices %u\n"
 		"MEM2 %.1f / %u MB  (pico %.1f)\n"
 		"livre %u MB  texturas %.1f MB  vertices %.1f MB\n"
 		"shaders %u  feitos na hora %u  falhas %u",
 		(double)g_shortest / 1e6, (double)g_longest / 1e6, std::max(ms - present - game, 0.0), present, game,
+		std::max(stage(STAGE_COMMANDS) - game, 0.0), stage(STAGE_SHADERS), stage(STAGE_TEXTURES), stage(STAGE_TARGETS),
+		stage(STAGE_INDICES) + stage(STAGE_VERTICES), stage(STAGE_DRAW), ticks(g_debug_gpu_waits, g_gpu_waits_before),
+		ticks(g_debug_reads, g_reads_before),
 		each(&DebugCounts::draws), each(&DebugCounts::kept), each(&DebugCounts::passes), each(&DebugCounts::vertices),
 		memory.used_kb / 1024.0, (unsigned)(X360_MEM2_COMMIT_BYTES >> 20), memory.most_kb / 1024.0, (unsigned)memory.free_mb,
 		texture_cache_bytes() / 1048576.0, vertex_stream_kept_bytes() / 1048576.0, (unsigned)shaders.made,
@@ -142,4 +155,7 @@ void debug_panel_end_frame(uint64_t present_nanoseconds)
 	g_frames = 0;
 	g_counts_before = g_debug_counts;
 	g_waited_before = g_debug_waited_for_game;
+	std::copy_n(g_debug_stages, STAGE_COUNT, g_stages_before);
+	g_gpu_waits_before = g_debug_gpu_waits;
+	g_reads_before = g_debug_reads;
 }
