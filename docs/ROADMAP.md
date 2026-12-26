@@ -61,11 +61,14 @@ carregados vem antes de qualquer outro estágio.
 ## 5. Desempenho
 
 - [x] Título e abertura perto de 30 fps no X360 Mobile
-- [ ] Mapa: 62 a 65 ms por quadro no melhor caso; eram 105. O limite agora é a CPU do renderer
-- [ ] Abrir no console. Até 2026-12-26 o jogo caía no boot. Causa, pelo `default.log`: gravação em `0x05000000`, o
-      primeiro byte da MEM1, onde o jogo põe o cabeçalho do heap (`0xC0000005`). A MEM1 era só reservada, sem memória; o
-      emulador deixa passar, o console não. Agora o começo dela recebe memória no boot e o resto quando é tocado
-      (`guest_memory_touch`). O conserto rodou no emulador e ainda não no console
+- [ ] Mapa: no X360 Mobile, 62 a 65 ms por quadro no melhor caso; eram 105. O limite agora é a CPU do renderer
+- [x] Abrir no console (2026-12-26): título, menus e abertura. A queda no boot era a MEM1 só reservada, sem memória; o
+      emulador deixa passar, o console não
+- [x] Com memória livre, no console: 60 fps no título e 38 a 39 na abertura; o mapa ainda não foi visto lá
+- [ ] Caber na memória do console. Ele caiu ao carregar o mapa, com 0 MB livres, e cada quadro sem memória levava 80 a 200 ms.
+      Causas: ao criar as camadas de blocos o jogo zera todas, o que dava memória a 44,5 MB nunca usados
+      (`guest_heap_zero` agora pula); texturas e vértices da tela anterior só eram soltos quando algo era desenhado; e uma
+      textura sem memória nunca era refeita. O livre que o emulador mostra não conta a MEM2, então só o console confirma
 - [ ] `lfs`/`stfs` em endereço desalinhado também só para no console. `src/fault_log.c` conserta na hora e registra
       `put right`; se aparecer no log, corrigir na origem
 - [ ] Medir no console e atacar o maior custo primeiro

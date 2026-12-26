@@ -3,9 +3,9 @@
 Camada de Xbox 360 para o [nsmbu-recomp](https://github.com/nsmbu-recomp/nsmbu-recomp): o recompilador e o runtime vêm de lá, e aqui fica só o que é
 do console. O alvo é um 360 com RGH ou JTAG.
 
-**Estado:** num Xbox 360 o jogo já passou por título, menus e abertura e chegou ao mapa-múndi: 60 fps no título e 38 a 39 no
-mapa. Ali ele caiu por falta de memória; o conserto ainda não foi testado no console. No X360 Mobile (Android) ele faz o
-mesmo caminho, mais devagar. Nenhuma fase foi testada.
+**Estado:** num Xbox 360 o jogo já passou por título, menus e abertura: 60 fps no título e 38 a 39 na abertura. Caiu por falta
+de memória ao carregar o mapa-múndi; o conserto ainda não foi testado no console. No X360 Mobile (Android) ele chega ao mapa,
+a cerca de 15 fps. Nenhuma fase foi testada.
 
 Este projeto não contém código nem dados do jogo. Use a sua própria cópia. O `nsmbu_game.xex` contém o código
 recompilado dela e o `shaders.bin`, os shaders dela, portanto não os distribua.
