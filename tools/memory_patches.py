@@ -110,6 +110,16 @@ HOOKS = {
     # A compressed file's reader, with the size of its buffer, 10 MB for most: what is shorter is read whole and unpacked with
     # all of it still there, 9 MB more than a course coming in after the world map has. By 1 MB the game unpacks as it reads.
     0x029C027C: "if (!ld32(r25 + 0x54u) && ld32(r25 + 0x50u) > 0x100000u) st32(r25 + 0x50u, 0x100000u);",
+    # The notice at the start, of the Wii Remote and the GamePad, stays 180 frames at least. The loading alone counts now.
+    0x0293186C: "r0 = 180u;",
+    # The sounds a player has, gone through as a scene opens. Until the sounds' archive is open there is no player, and this
+    # read what is at a null pointer.
+    0x0296843C: "if (r3 < 0x10000u) goto L_029684F4;",
+    # The choice between Wii Remote and GamePad before the number of players: it doesn't open, which leaves the first, the
+    # one the game puts there itself. Going back from the next page, and from the characters', goes to the page before it.
+    0x0293CD70: "r0 = 0u; st8(r3 + 0x3960u, r0); st8(r3 + 0x3961u, r0);",
+    0x0293CEF8: "goto L_0293CF28;",
+    0x0293D144: "r4 -= 0x20u;",
     # The six buffers agl's renderer records its commands in, 4 MB each: the title uses 0.3 of all of them.
     0x02A0DAE4: "if (r28 > 0x100000u) r28 = 0x100000u;",
 }

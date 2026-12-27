@@ -75,6 +75,8 @@ da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x400
 (`streamed_data.cpp`). Uma thread lê todos, na ordem: o que um desenho espera, o que a última visita ao mapa usou primeiro
 (a leitura começa quando a cena do mapa é criada), a geometria do mundo atual, a dos outros já vistos. Depois da abertura, um
 desenho cujos dados ainda não chegaram fica para um quadro seguinte, em vez de parar a imagem.
+O que o mapa usa primeiro fica em `worlds.gpu.first`, ao lado do arquivo, para a primeira visita depois de ligar o jogo. Pode
+ser apagado: o jogo o refaz.
 
 **O controle é lido a cada 8 ms, fora do passo do jogo** (`input_x360.cpp`). Um toque mais curto que um quadro lento fica
 guardado até o próximo passo.
@@ -117,6 +119,14 @@ alvo, a imagem dele é esquecida (`look_at_memory`): na fase seguinte pode haver
 
 **Cada envio de comandos fecha a página de uploads.** O X360 Mobile perde o que a CPU escreve numa página que a GPU já leu.
 Quando o xsdk envia comandos, `gpu_upload_take` passa à página seguinte (`PAGE_BYTES`).
+
+**No X360 Mobile, uma passagem só para a tela.** Quando um desenho sem teste de profundidade vem antes de um com teste, ele
+troca de passagem sem esperar a anterior, e botões e textos somem por um quadro. Por isso, só nele, os desenhos sem teste ganham
+um em que sempre passam (`latte_draw.cpp`), e a tela é copiada duas vezes (`bring_out`), pois a primeira cópia pode sair antes
+dos últimos desenhos.
+
+**Só o controle.** O jogo não pergunta mais se é com Wii Remote ou GamePad: `memory_patches.py` deixa o estado dessa tela
+passar direto com a primeira opção, e o "voltar" da tela seguinte pula por cima dela.
 
 **O que toma a imagem de volta fica de fora.** O fundo desfocado das fases não é feito, pois tiraria a imagem da eDRAM várias
 vezes. Quem desenharia a partir dele também sai (`draws_blur`): no deserto, o ar tremendo pintava o céu de preto.
