@@ -58,6 +58,8 @@ bool latte_texture_decode(const LatteTextureInfo &info, uint32_t level, uint32_t
 // level only, all that Xenos's 3D textures have here. STATUS_NOT_SUPPORTED for what isn't done.
 // first: the largest level to take, for a smaller texture; more than 0 only for a 2D one that has it.
 NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest_base, XsdkTexture &texture, uint32_t first = 0);
+// Gives back the memory of the fonts kept encoded, when there is little.
+void latte_texture_forget_encoded();
 
 // A GX2Surface's fields; tile_mode is GX2's here.
 struct LatteSurface {

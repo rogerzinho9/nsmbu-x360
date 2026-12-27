@@ -147,7 +147,8 @@ static void enqueue(Op op, const uint32* payload, uint32 n) {
 '''),
     (r"        if \(render::deferred_present_due\(\) && render::g_backend && render::g_backend->repeat_present\)\n"
      r"            render::g_backend->repeat_present\(\);\n        execute_one\(op, &words\[i \+ 1\], n\);\n",
-     '''        if (op == OP_SET_REGS && n) {
+     '''        x360_prefetch(&words[i + X360_AHEAD_BYTES / 4]);
+        if (op == OP_SET_REGS && n) {
             apply_regs(words[i + 1], &words[i + 2], n - 1);
             i += 1 + n;
             continue;
@@ -172,6 +173,11 @@ static void wait_for_swap() {
     }
 }
 HLE(gx2, GX2DrawDone) {
+    if (only_swap_left() && nsmbu_course_goes_on()) {
+        g_swap_waited_later = true;
+        ret(c, 1);
+        return;
+    }
     BlockingScope b;
     if (only_swap_left()) {
         wait_for_swap();
@@ -228,6 +234,25 @@ EDITS["src/hle/fs.cpp"] = [
      "    if (dst < X360_VIRTUAL_END) guest_heap_commit(dst, size * count);\n    size_t n;\n    {\n        BlockingScope b;\n\n"),
     (r"        n = fwrite\(mem::ptr\(src\), ", "        guest_heap_commit(src, size * count);\n        n = fwrite(mem::ptr(src), "),
     (r"HLE\(nn_save, SAVEFlushQuota\) \{ ret\(c, 0\); \}", "HLE(nn_save, SAVEFlushQuota) { save_flush(); ret(c, 0); }")]
+# The unpacker (src/yaz0.c) has the game's processor while it works, and gives it back while it waits for the disk.
+EDITS["src/hle/fs.cpp"] += [(r"\Z", '''
+extern "C" uint32_t yaz0_ready(const uint8_t* in, uint32_t bytes) {
+    const uint32_t there = file_reads_ready(in, bytes, false);
+    if (there) return there;
+    BlockingScope b;
+    return file_reads_ready(in, bytes, true);
+}
+''')]
+# Whether a file of the game's is there, and its size, from memory (src/platform/content_index.h).
+EDITS["src/hle/fs.cpp"] += [
+    (r"    struct stat st;\n    if \(stat\(p\.c_str\(\), &st\) == 0\) return p;\n    static std::mutex mu;\n",
+     "    struct stat st;\n    if (content_find(config::game_dir + \"/content\", p, nullptr) != CONTENT_UNKNOWN || stat(p.c_str(), &st) == 0) return p;\n"
+     "    static std::mutex mu;\n"),
+    (r"    if \(stat\(read_path\(gpath\)\.c_str\(\), &st\) != 0\) return FS_NOT_FOUND;\n",
+     "    const std::string path = read_path(gpath);\n"
+     "    const ContentKnown known = content_find(config::game_dir + \"/content\", path, &st);\n"
+     "    if (known == CONTENT_MISSING || (known == CONTENT_UNKNOWN && stat(path.c_str(), &st) != 0)) return FS_NOT_FOUND;\n"),
+    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "content_index.h"\n')]
 # Both ways to read a file.
 EDITS["src/hle/fs.cpp"] += [
     (r"n = fread\(mem::ptr\(dst\), 1, \(size_t\)size \* count, f\);(?=\n    \}\n    %s)" % after,
@@ -248,6 +273,31 @@ EDITS["src/gx2/gx2_core.cpp"] += [
     (r"    if \(draw_runs::any_on\(\) && draw_runs::before_op\(op, p, n\)\) return;\n", ""),
 ]
 
+# In a course that isn't changing, the logic of a frame runs while the last one is still being drawn. All of it comes before
+# the frame's first command, and what the renderer reads is double: of 15000 ranges a frame, none was another by then. So the
+# wait is at that command, not where the game asks for it. On the map the logic writes over vertices and constants that are
+# still to be read.
+EDITS["src/gx2/gx2_core.cpp"] += [
+    (r"static void enqueue\(Op op, const uint32\* payload, uint32 n\) \{\n",
+     '''static std::atomic<bool> g_swap_waited_later;
+void finish_last_frame() {
+    if (!g_swap_waited_later.load()) return;
+    {
+        std::unique_lock<std::mutex> lk(g_q_mutex);
+        while (g_swaps_reached < g_swaps_queued && !threads::reboot_killing())
+            g_q_done_cv.wait_for(lk, std::chrono::milliseconds(2));
+    }
+    g_swap_waited_later = false;
+}
+
+static void enqueue(Op op, const uint32* payload, uint32 n) {
+    if (op != OP_INVALIDATE) finish_last_frame();
+'''),
+    (r"void emit\(Op op, const uint32\* payload, uint32 n\) \{\n",
+     "void emit(Op op, const uint32* payload, uint32 n) {\n    if (op != OP_INVALIDATE && g_swap_waited_later.load()) {\n"
+     "        BlockingScope b;\n        finish_last_frame();\n    }\n"),
+    (r'#include "vsync_pacing\.h"\n', '#include "vsync_pacing.h"\n#include <atomic>\n#include "x360_prefetch.h"\nbool nsmbu_course_goes_on();\n'),
+]
 # How long the render thread has nothing to do, for the panel (src/render/debug_panel.h).
 EDITS["src/gx2/gx2_core.cpp"] += [
     (r'#include "vsync_pacing\.h"\n', '#include "vsync_pacing.h"\n#include "debug_panel.h"\n#include "guest_memory.h"\n#include "render_idle.h"\n'),
@@ -333,7 +383,22 @@ EDITS["src/hooks/cs_probe.cpp"] = [
     (r'        LOG\("\[scene\] CourseSelect from save \(controller %s\)",\n(.*?;)\n',
      '    {\n        map_prepare();\n        LOG("[scene] CourseSelect from save (controller %s)",\n'
      '            guest_has_pro_controller() ? "Pro Controller" : "Wii Remote");\n    }\n'),
+    (r"extern \"C\" void hook_02994164\(Cpu\* c\) \{\n",
+     "namespace gx2 { void finish_last_frame(); }\nextern \"C\" void hook_02994164(Cpu* c) {\n    gx2::finish_last_frame();\n"),
+    (r"    interp::begin_course_setup\(\);\n", "    gx2::finish_last_frame();\n    interp::begin_course_setup();\n"),
     (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "input_steps.h"\n#include "map_textures.h"\n')]
+# For GX2DrawDone, on the game's own thread: a course, with no other scene to come and no wipe over it.
+EDITS["src/mods/sdk/nsmbu.cpp"] = [
+    (r"bool scene_transition\(uint32_t creator, uint32_t fader, std::string& err\) \{\n",
+     '''bool course_goes_on() {
+    std::string err;
+    uint32_t now = 0;
+    return t_guest_cpu && scene_now_creator(now, err) && now == kCreatorCourseTask && scene_change_open(err);
+}
+
+bool scene_transition(uint32_t creator, uint32_t fader, std::string& err) {
+'''),
+    (r"\Z", "\nbool nsmbu_course_goes_on() { return mods::scene::course_goes_on(); }\n")]
 # This project's renderer takes Vulkan's place, so what upstream asks of Vulkan it asks of ours.
 EDITS["src/gfx/renderer.cpp"] = [
     (r"void select_decompiler_api\(render::Api api\);\n",

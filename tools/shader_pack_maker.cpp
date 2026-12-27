@@ -31,6 +31,9 @@ struct Variant {
 
 // The number of bones that move a vertex, which is what the game's vertex shaders branch on.
 constexpr uint32_t kBonesMost = 4;
+// In vectors, as LatteShaderKey has them.
+constexpr uint16_t MODEL_BLOCKS[] = { 0, 0x10, 0x10, 0x42, 0x29 }, BONES_BLOCK_MOST = 0x60;
+constexpr uint32_t BONES_BLOCK = 2;
 
 std::vector<LatteFixedConstant> read_fixed(const char *text)
 {
@@ -327,14 +330,26 @@ int main(int argc, char **argv)
 		registers.resize(registers.size() + 64);
 		std::vector<LatteShaderKey> keys = { plain };
 		LatteShader facts;
-		if (!plain.pixel && latte_shader_translate(plain, registers.data(), code.data(), head[2], facts) &&
-			facts.branch_constants.size() == 1)
+		const bool branches = !plain.pixel && latte_shader_translate(plain, registers.data(), code.data(), head[2], facts) &&
+			!facts.branch_constants.empty();
+		if (branches && facts.branch_constants.size() == 1)
 			for (uint32_t bones = 0; bones <= kBonesMost; bones++) {
 				LatteShaderKey key = plain;
 				key.fixed = facts.branch_constants;
 				key.fixed[0].bits = bones;
 				keys.push_back(key);
 			}
+		// What tells the title so: it asks with the sizes of a model's blocks, and the bones' is of several. It draws with
+		// one of the above, so these needn't be compiled.
+		const size_t asked_first = keys.size();
+		if (branches)
+			for (uint16_t size = 0x10; size <= BONES_BLOCK_MOST; size += 0x10) {
+				LatteShaderKey key = plain;
+				std::copy(std::begin(MODEL_BLOCKS), std::end(MODEL_BLOCKS), key.block_sizes);
+				key.block_sizes[BONES_BLOCK] = size;
+				keys.push_back(key);
+			}
+		const size_t asked_last = keys.size();
 		const auto [first, last] = variants.equal_range(code_hash(code));
 		for (auto it = first; it != last; ++it) {
 			LatteShaderKey key = plain;
@@ -351,13 +366,19 @@ int main(int argc, char **argv)
 			key.fixed = read_fixed(it->second.fixed.c_str());
 			keys.push_back(key);
 		}
-		for (const LatteShaderKey &key : keys) {
+		for (size_t asked = 0; asked < keys.size(); asked++) {
+			const LatteShaderKey &key = keys[asked];
 			LatteShader shader;
 			if (!latte_shader_translate(key, registers.data(), code.data(), head[2], shader)) {
 				failed++;
 				continue;
 			}
 			const uint64_t spirv = shader_hash(shader.spirv.data(), shader.spirv.size());
+			if (asked >= asked_first && asked < asked_last && !earlier.contains(spirv) && !done.contains(spirv)) {
+				write_record(output, shader_known_hash(key, registers.data(), code.data(), head[2], code_hash(code)), true,
+					(uint32_t)number, shader_known_write(key, { shader, spirv, false }));
+				continue;
+			}
 			const bool first_time = done.insert(spirv).second;
 			char why[256] = "";
 			std::vector<uint32_t> &record = earlier[spirv];

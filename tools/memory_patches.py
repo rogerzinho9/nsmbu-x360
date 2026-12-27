@@ -121,7 +121,32 @@ for call in SPARSE_CALLS:
     HOOKS[call], HOOKS[call + 4] = SPARSE % 1, SPARSE % 0
 HOOK_MARK = "/* tools/memory_patches.py */"
 DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "platform/sound_stream.h", "world_cache.h",
-                                                                               "yaz0.h", "platform/course_menu.h"))
+                                                                               "yaz0.h", "platform/course_menu.h", "text_run.h"))
+
+
+# The game's loop that measures a text, by its instructions: length + 1; more than the limit?; place + 1; if so, out; the byte
+# there; is it 0?; if not, again. At its beginning it skips what isn't the end (src/text_run.h), and then goes on as it was.
+INSTRUCTION = re.compile(r"^.*/\* ([0-9A-F]{8}): ([0-9A-F]{8}) \*/.*$", re.M)
+TEXT_RUN = "if (ld8(r%d + 1u)) { uint32_t run = text_run(ppc_ptr(r%d), (int32_t)(r%d - r%d)); r%d += run; r%d += run; }"
+TEXT_LOOPS_LEAST = 600
+
+
+def add_text_runs(text):
+    found = [(line.start(), int(line[1], 16), int(line[2], 16)) for line in INSTRUCTION.finditer(text)]
+    places = []
+    for loop in zip(*(found[i:] for i in range(7))):
+        add, compare, step, out, load, test, again = (code for _, _, code in loop)
+        length, place, byte = add >> 21 & 31, step >> 21 & 31, load >> 21 & 31
+        limit = compare >> 11 & 31
+        if (again == 0x4082FFE8 and add == 0x38000001 | length << 21 | length << 16 and step == 0x38000001 | place << 21 | place << 16 and
+                compare == 0x7C000000 | length << 16 | limit << 11 and out >> 16 == 0x4181 and
+                load == 0x88000000 | byte << 21 | place << 16 and test == 0x2C000000 | byte << 16 and
+                len({length, place, limit}) == 3 and length and place and byte not in (length, place, limit) and
+                [address for _, address, _ in loop] == list(range(loop[0][1], loop[0][1] + 28, 4))):
+            places.append((loop[0][0], TEXT_RUN % (place, place, limit, length, length, place)))
+    for start, code in reversed(places):
+        text = text[:start] + "    " + code + " " + HOOK_MARK + "\n" + text[start:]
+    return text, len(places)
 
 
 def add_hooks(text, left):
@@ -135,15 +160,22 @@ def add_hooks(text, left):
         text = text[:start] + "    " + code + " " + HOOK_MARK + "\n" + text[start:]
         left.discard(address)
         added = True
+    text, runs = add_text_runs(text)
+    left.text_runs += runs
+    added |= runs > 0
     if added:
         at = text.index("\nvoid ") + 1
         text = text[:at] + DECLARATIONS + text[at:]
     return text
 
 
+class HooksLeft(set):
+    text_runs = 0
+
+
 def process_folder(folder):
     patches = {**PATCHES, **RESTORED}
-    left, hooks_left = dict(patches), set(HOOKS)
+    left, hooks_left = dict(patches), HooksLeft(HOOKS)
     for path in sorted(folder.glob("code_*.c")):
         text = new = path.read_text()
         for address, (old, value) in patches.items():
@@ -162,7 +194,9 @@ def process_folder(folder):
         sys.exit("memory_patches: no instruction at " + ", ".join("%08X" % a for a in left))
     if hooks_left:
         sys.exit("memory_patches: no instruction at " + ", ".join("%08X" % a for a in sorted(hooks_left)))
-    print("memory_patches: %d constants, %d calls from the heaps" % (len(PATCHES), len(HOOKS)))
+    if hooks_left.text_runs < TEXT_LOOPS_LEAST:
+        sys.exit("memory_patches: only %d of the loops that measure a text" % hooks_left.text_runs)
+    print("memory_patches: %d constants, %d calls from the heaps, %d texts measured" % (len(PATCHES), len(HOOKS), hooks_left.text_runs))
 
 
 if __name__ == "__main__":

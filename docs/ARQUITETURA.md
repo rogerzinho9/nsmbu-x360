@@ -118,6 +118,24 @@ alvo, a imagem dele é esquecida (`look_at_memory`): na fase seguinte pode haver
 **Cada envio de comandos fecha a página de uploads.** O X360 Mobile perde o que a CPU escreve numa página que a GPU já leu.
 Quando o xsdk envia comandos, `gpu_upload_take` passa à página seguinte (`PAGE_BYTES`).
 
+**O que toma a imagem de volta fica de fora.** O fundo desfocado das fases não é feito, pois tiraria a imagem da eDRAM várias
+vezes. Quem desenharia a partir dele também sai (`draws_blur`): no deserto, o ar tremendo pintava o céu de preto.
+
+**Na fase, o jogo não espera a GPU acabar.** `GX2DrawDone` volta logo quando só falta mostrar o quadro, e a espera passa para o
+quadro seguinte. Assim a CPU do jogo e a da GPU trabalham juntas. No mapa e nos menus continua como no Wii U.
+
+**Ler e descompactar ao mesmo tempo.** Um arquivo Yaz0 grande volta para o jogo depois dos primeiros 64 KB; o resto é lido por
+outra thread enquanto `yaz0.c` descompacta, e ele espera quando alcança a leitura (`file_reads_ready`).
+
+**As pastas do disco ficam na memória.** O jogo pergunta por milhares de arquivos ao abrir o mapa, muitos inexistentes.
+`content_index.cpp` responde sem ir ao disco.
+
+**Laços do código recompilado que medem textos** andam uma palavra por vez, não um byte: `add_text_runs`, em
+`tools/memory_patches.py`, troca os 655 que têm essa forma por `src/text_run.c`.
+
+**Traduções previstas no `shaders.bin`.** Os shaders que mudam com o número de ossos são traduzidos uma vez só para saber disso.
+O gerador faz essa tradução para os tamanhos de bloco que o jogo usa; o que ainda faltar aparece no log, para a próxima vez.
+
 Para examinar um quadro, compile com `X360_TRACE_FRAME=480`: um quadro a cada 480 vai inteiro para o log, desenho por desenho.
 
 ## Riscos, do maior para o menor

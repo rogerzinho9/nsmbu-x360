@@ -106,6 +106,8 @@ resto é o código-fonte dos shaders, que o jogo carrega e não usa.
 | PC | `tests/host/streamed_data_test.cpp ARQUIVO` | o que o cache do mapa devolve é o que está no arquivo; ARQUIVO é criado pelo teste |
 | PC | `tests/host/vertex_stream_test.cpp` | os vértices guardados continuam lá até a GPU os ler, sem encher a memória |
 | PC | `tests/host/file_reads_test.cpp PASTA` | o que foi lido adiantado é o que está no arquivo; os arquivos são criados em PASTA |
+| PC | `tests/host/content_index_test.cpp PASTA` | o índice das pastas responde o mesmo que o disco |
+| PC | `tests/host/text_run_test.cpp` | medir um texto por palavras dá o mesmo que byte a byte |
 | PC | `tests/host/yaz0_test.c` | o descompactador nativo faz o mesmo que o do jogo, onde quer que o arquivo seja cortado |
 | PC | `tests/host/shader_pack_test.cpp LISTA PACOTE` | o pacote de shaders dá o mesmo que traduzir cada um na hora; compile como diz o começo do teste |
 | PC | `tests/host/dxt5_test.cpp` | o erro da compressão das fontes é pequeno |

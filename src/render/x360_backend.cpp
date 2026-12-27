@@ -297,6 +297,7 @@ void x360_render_idle()
 		return;
 	if (NT_SUCCESS(xsdk_gpu_wait(xsdk_gpu_fence(), TIMEOUT_MS))) {
 		texture_cache_empty();
+		latte_texture_forget_encoded();
 		vertex_stream_empty();
 		targets_trim(true);
 	}

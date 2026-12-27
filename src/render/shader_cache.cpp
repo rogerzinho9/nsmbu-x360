@@ -189,6 +189,8 @@ std::string make(ShaderProgram &program, LatteShaderKey key, bool whole, const u
 			return "translating: " + program.facts.error;
 	}
 	if (!key.pixel && !whole && key.fixed.empty() && !program.facts.branch_constants.empty()) {
+		if (!found)
+			log_known(key, header, code_hash);
 		program.waits = program.usable = true;
 		release(program.facts.spirv);
 		return {};

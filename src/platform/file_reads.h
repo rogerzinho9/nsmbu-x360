@@ -13,6 +13,9 @@ void file_reads_whole(std::FILE *file);
 // fread, counted as this file's. After a large read, the same amount that follows is read by a thread meanwhile: the game
 // goes through its archives in pieces of 1 MB, and unpacks each before it asks for the next.
 size_t file_reads_read(void *to, size_t bytes, std::FILE *file);
+// How many of these bytes are there: the end of a packed archive comes after the game has its read back. wait: till there are
+// some. All of them for any other place in memory.
+uint32_t file_reads_ready(const void *from, uint32_t bytes, bool wait);
 // Logs a read that took far longer than its bytes need, as one that waits for the disk to start turning.
 void file_reads_slow(const char *what, size_t bytes, uint64_t us);
 // Before the file is closed: logs what was read of it, if that was much.

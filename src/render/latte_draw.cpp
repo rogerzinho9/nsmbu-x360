@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/runtime.h"
+#include "x360_prefetch.h"
 #include "gpu_upload.h"
 #include "latte_state.h"
 #include "latte_texture.h"
@@ -284,6 +285,21 @@ float constant_value(uint32_t bits, bool integers)
 	return value;
 }
 
+// Asks for the blocks a draw's constants are in, which are read once the rest of it is ready.
+void prefetch_constants(const uint32_t *registers, const ShaderProgram &program)
+{
+	constexpr uint32_t LINES_MOST = 16;
+	const uint32_t blocks = program.pixel ? UNIFORM_BLOCKS_PS : UNIFORM_BLOCKS_VS;
+	for (const LatteConstantRange &range : program.facts.constants) {
+		if (range.kind != LATTE_CONSTANT_BLOCK)
+			continue;
+		const uint32_t *const words = &registers[blocks + range.bank * WORDS_PER_RESOURCE];
+		const uint32_t vectors = words[0] ? (words[1] + 1) / 16 : 0;
+		if (range.index < vectors)
+			x360_prefetch_range(mem::ptr(words[0] + range.index * 16), std::min<uint32_t>(range.count, vectors - range.index) * 16, LINES_MOST);
+	}
+}
+
 void read_constants(const uint32_t *registers, const ShaderProgram &program, float (*values)[4])
 {
 	memset(values, 0, program.constants_end * sizeof values[0]);
@@ -476,6 +492,7 @@ enum : uint32_t {
 	BLENDS = 0xFF00,
 	GAMEPAD_WIDTH = 854,
 	GAMEPAD_HEIGHT = 480,
+	CB_COLOR0_BASE = 0xA010,
 	CB_COLOR0_TILE = 0xA030,
 	CB_COLOR0_FRAG = 0xA038,
 };
@@ -498,6 +515,28 @@ uint64_t recipe_kind(const uint32_t *registers, const ShaderProgram &pixel, cons
 	uint64_t hash = mix(pixel.code_hash, vertex.code_hash);
 	for (const BoundTexture &bound : textures)
 		hash = mix(hash, (uint64_t)bound.texture.address << 32 | bound.slot);
+	return hash | 1;
+}
+
+// The same from the registers alone, before the textures are looked up. Also 0 if one of them is a picture that was drawn,
+// as looking it up is what says it was read.
+uint64_t recipe_quick(const uint32_t *registers, const ShaderProgram &pixel, const ShaderProgram &vertex, uint32_t vertices)
+{
+	const uint32_t width = registers[CB_COLOR0_TILE] & 0xFFFF, height = registers[CB_COLOR0_FRAG];
+	if (vertices != 3 || !width || width > KEPT_SIDE || height > KEPT_SIDE)
+		return 0;
+	uint64_t hash = mix(mix(pixel.code_hash, vertex.code_hash), (uint64_t)registers[CB_TARGET_MASK] << 32 | registers[CB_COLOR_CONTROL]);
+	hash = mix(hash, registers[DB_DEPTH_CONTROL]);
+	for (const ShaderProgram *program : { &pixel, &vertex })
+		for (uint32_t unit = 0; unit < LATTE_TEXTURE_UNITS; unit++) {
+			if (program->slots[unit] == NO_SLOT)
+				continue;
+			const uint32_t *const words = &registers[(program->pixel ? TEXTURE_WORDS_PS : TEXTURE_WORDS_VS) + unit * WORDS_PER_RESOURCE];
+			if (targets_find(words[2] << 8))
+				return 0;
+			for (uint32_t i = 0; i < WORDS_PER_RESOURCE; i++)
+				hash = mix(hash, words[i]);
+		}
 	return hash | 1;
 }
 
@@ -538,11 +577,21 @@ bool light_can_wait(RenderSurface &light, uint64_t kind)
 	return !(read >> light.recipe_draw & 1) || (one && (frame + (mix(light.address, 1) >> 32)) % LIGHT_FRAMES);
 }
 
+// Where this frame's blurred background was to be, and the frame.
+uint32_t g_blur;
+uint64_t g_blur_frame;
+
 // Passes the console does without, each of which took the picture out of eDRAM and back. True for a draw that is done.
 bool screen_pass(const uint32_t *registers, uint64_t shader)
 {
 	switch (shader) {
 	case BLUR_SHRINK:
+		// Made in steps, each half of the one before: the first is what the others and the drawing start from.
+		if (g_blur_frame != gpu_upload_frame()) {
+			g_blur_frame = gpu_upload_frame();
+			g_blur = registers[CB_COLOR0_BASE];
+		}
+		return true;
 	case BLUR_DRAW:
 	case EDGES_LUMA:
 		return true;
@@ -559,6 +608,22 @@ bool screen_pass(const uint32_t *registers, uint64_t shader)
 	if (!(shader == EDGES_DRAW ? targets_rename(from, to) : targets_hand_over(from, to)))
 		targets_copy(from, to);
 	return true;
+}
+
+// The desert draws its blurred background with the air's shimmer, by a shader of its own, and others may: over the whole
+// screen, from the blurred picture, which isn't there: it would come out black. Without it the background stays sharp.
+bool draws_blur(const uint32_t *registers, const ShaderProgram &pixel, uint32_t vertices)
+{
+	if (vertices != 3 || !g_blur || g_blur_frame != gpu_upload_frame())
+		return false;
+	for (uint32_t unit = 0; unit < LATTE_TEXTURE_UNITS; unit++) {
+		if (pixel.slots[unit] == NO_SLOT || registers[TEXTURE_WORDS_PS + unit * WORDS_PER_RESOURCE + 2] << 8 != g_blur)
+			continue;
+		// The same memory is another buffer later in the frame.
+		const RenderSurface *const surface = targets_find(g_blur);
+		return !surface || !(surface->stored || surface->dirty || surface->cleared);
+	}
+	return false;
 }
 
 // One triangle over the whole of the colour buffers, which keeps nothing of what was there.
@@ -676,6 +741,20 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	if (screen_pass(registers, pixel->code_hash))
 		return;
 
+	if (draws_blur(registers, *pixel, count))
+		return;
+	const uint64_t quick = recipe_quick(registers, *pixel, *vertex, count);
+	RenderSurface *const light = quick ? targets_color(registers, 0) : nullptr;
+	const bool known_light = light && light->recipe && light->recipe_quick == quick;
+	const bool light_waits = known_light && light_can_wait(*light, light->recipe_kind);
+	if (light_waits && (light->stored || light->dirty) && targets_slot(light) < 0) {
+		light->cleared = false;
+		g_debug_counts.kept++;
+		return;
+	}
+	prefetch_constants(registers, *vertex);
+	prefetch_constants(registers, *pixel);
+
 	debug_stage(STAGE_SHADERS);
 	static Indices indices;
 	if (!find_indices(registers, primitive, count, index_type, index_address, indices)) {
@@ -703,7 +782,8 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	debug_stage(STAGE_TEXTURES);
 	const uint64_t kind = recipe_kind(registers, *pixel, *vertex, textures, count);
 	RenderSurface *const kept = kind ? targets_color(registers, 0) : nullptr;
-	const bool waits = kept && light_can_wait(*kept, kind);
+	// Asked once a draw, as it counts them.
+	const bool waits = kept && (known_light && light == kept ? light_waits && kept->recipe_kind == kind : light_can_wait(*kept, kind));
 	const bool there = kept && (kept->stored || kept->dirty) && targets_slot(kept) < 0;
 	const uint64_t made_from = kept && !(waits && there) ? recipe(registers, *pixel, *vertex, kind) : 0;
 	if (there && (waits || kept->recipe == made_from)) {
@@ -816,6 +896,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	if (kept) {
 		kept->recipe = made_from;
 		kept->recipe_kind = kind;
+		kept->recipe_quick = quick;
 	}
 	g_totals.drawn++;
 	g_debug_counts.draws++;

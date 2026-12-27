@@ -72,7 +72,8 @@ static bool repeat(Yaz0 *state, uint32_t count)
 	return true;
 }
 
-int32_t yaz0_unpack(Yaz0 *state, const uint8_t *in, uint32_t bytes)
+// Returns what is left of the bytes, all of which are there, or below 0 for an error.
+static int32_t unpack_ready(Yaz0 *state, const uint8_t *in, uint32_t bytes)
 {
 	while (bytes && state->left > 0) {
 		if (state->step == STEP_ITEM && !state->mask) {
@@ -108,6 +109,19 @@ int32_t yaz0_unpack(Yaz0 *state, const uint8_t *in, uint32_t bytes)
 			}
 			state->mask >>= 1;
 		}
+	}
+	return (int32_t)bytes;
+}
+
+int32_t yaz0_unpack(Yaz0 *state, const uint8_t *in, uint32_t bytes)
+{
+	while (bytes && state->left > 0) {
+		const uint32_t ready = yaz0_ready ? yaz0_ready(in, bytes) : bytes;
+		const int32_t left = unpack_ready(state, in, ready);
+		if (left < 0)
+			return left;
+		in += ready - (uint32_t)left;
+		bytes -= ready - (uint32_t)left;
 	}
 	return !state->left && !state->limited && bytes > PADDING_MOST ? ERROR_DATA : state->left;
 }

@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 #include "dxt5.h"
 #include "gpu_pool.h"
 #include "latte_texture.h"
 #include "xsdk/gpu.h"
+#include "x360_prefetch.h"
 
 namespace {
 
@@ -49,6 +51,64 @@ void halve(std::vector<uint8_t> &rows)
 	}
 }
 
+// The text's font and the one with pictures come again with every course, menu and map, the same each time, and encoding
+// one stops the picture for 130 ms. What was made of the last ones stays, 1 MB each, known by the texels.
+struct Encoded {
+	uint64_t contents, used;
+	std::vector<uint8_t> rows;
+};
+Encoded g_encoded[2];
+
+uint64_t contents_of(const LatteTextureInfo &info, const uint8_t *guest_base)
+{
+	uint64_t hash = 1;
+	const auto mix = [&](uint64_t value) {
+		hash = (hash ^ value) * 0x9E3779B97F4A7C15ull;
+		hash ^= hash >> 32;
+	};
+	mix((uint64_t)info.width << 32 | info.height);
+	mix((uint64_t)info.pitch << 32 | info.format);
+	mix((uint64_t)info.swizzle << 32 | info.tile_mode);
+	const uint64_t *const words = (const uint64_t *)(guest_base + info.address);
+	const uint32_t count = info.pitch * info.height / 2;
+	// Four at a time, as each step waits for the one before.
+	uint64_t lanes[4] = { 1, 2, 3, 4 };
+	for (uint32_t i = 0; i + 4 <= count; i += 4) {
+		if (!(i % (X360_CACHE_LINE / 8)))
+			x360_prefetch(&words[i + X360_AHEAD_BYTES / 8]);
+		for (uint32_t k = 0; k < 4; k++) {
+			lanes[k] = (lanes[k] ^ words[i + k]) * 0x9E3779B97F4A7C15ull;
+			lanes[k] ^= lanes[k] >> 32;
+		}
+	}
+	for (const uint64_t lane : lanes)
+		mix(lane);
+	return hash;
+}
+
+// The kept one of these texels, or the place for them, with no rows.
+Encoded &encoded_of(uint64_t contents)
+{
+	static uint64_t uses;
+	Encoded *oldest = &g_encoded[0];
+	for (Encoded &one : g_encoded) {
+		if (one.contents == contents && !one.rows.empty()) {
+			one.used = ++uses;
+			return one;
+		}
+		if (one.used < oldest->used)
+			oldest = &one;
+	}
+	*oldest = { contents, ++uses, {} };
+	return *oldest;
+}
+
+}
+
+void latte_texture_forget_encoded()
+{
+	for (Encoded &one : g_encoded)
+		one = {};
 }
 
 NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest_base, XsdkTexture &texture, uint32_t first)
@@ -95,6 +155,11 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 			// A part at a time: a whole one is up to 4 MB more, and a new course asks for it when memory is shortest.
 			const uint32_t part = encoded ? height : ROWS_AT_ONCE;
 			for (uint32_t row = 0; row < height; row += part) {
+				Encoded *const kept = encoded ? &encoded_of(contents_of(info, guest_base)) : nullptr;
+				if (kept && !kept->rows.empty()) {
+					xsdk_texture_upload_slice_rows(&texture, level, slice, row, height, kept->rows.data(), width * format.block_bytes);
+					continue;
+				}
 				if (!latte_texture_decode(info, first + level, slice, guest_base, rows, row, encoded ? UINT32_MAX : part)) {
 					gpu_pool_free(texture);
 					return STATUS_NOT_SUPPORTED;
@@ -103,6 +168,8 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 					rows = dxt5_encode(rows.data(), info.width, info.height);
 				if (format.halved)
 					halve(rows);
+				if (kept)
+					kept->rows = rows;
 				xsdk_texture_upload_slice_rows(&texture, level, slice, row, std::min(part, height - row), rows.data(),
 					width * (format.halved ? format.block_bytes / 2 : format.block_bytes));
 			}

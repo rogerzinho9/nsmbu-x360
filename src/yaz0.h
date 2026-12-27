@@ -24,6 +24,8 @@ typedef struct {
 
 // Unpacks a piece that comes after the header. Returns the bytes still to come, or below 0 for an error.
 int32_t yaz0_unpack(Yaz0 *state, const uint8_t *in, uint32_t bytes);
+// Waits till some of what is at in is there, and returns how much of it is. The title's; where there is none, all is there.
+uint32_t yaz0_ready(const uint8_t *in, uint32_t bytes) __attribute__((weak));
 // Unpacks a whole archive that is in memory, from its header. Returns the bytes it gives.
 uint32_t yaz0_unpack_whole(uint8_t *out, const uint8_t *archive);
 

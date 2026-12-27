@@ -44,6 +44,8 @@ struct RenderSurface {
 	// The shaders and textures among them. A frame may make such a picture more than once: the last frame that did, which
 	// of its pictures is here, and those that draws read, by a bit each, in that frame and in the one before.
 	uint64_t recipe_kind, recipe_frame;
+	// The registers it was last made from, by which one that can wait is told before its textures are looked up. 0: it can't be.
+	uint64_t recipe_quick;
 	uint32_t recipe_draw, recipe_reads, recipe_read_before;
 };
 

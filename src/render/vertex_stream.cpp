@@ -7,6 +7,7 @@
 #include <unordered_map>
 
 #include "core/runtime.h"
+#include "x360_prefetch.h"
 #include "gpu_upload.h"
 #include "guest_memory.h"
 #include "streamed_data.h"
@@ -384,6 +385,8 @@ bool copy_streams(const uint32_t *registers, const std::vector<VertexAttribute> 
 					const volatile Pair *const pairs = (const volatile Pair *)from;
 					volatile Pair *const to = (volatile Pair *)memory.words;
 					for (; i + 8 <= given / 4; i += 8) {
+						if (!(i % (X360_CACHE_LINE / 4)))
+							x360_prefetch(from + i + X360_AHEAD_BYTES / 4);
 						const uint64_t a = pairs[i / 2], b = pairs[i / 2 + 1], c = pairs[i / 2 + 2], d = pairs[i / 2 + 3];
 						to[i / 2] = a;
 						to[i / 2 + 1] = b;
@@ -555,8 +558,17 @@ uint64_t hash_sources(const std::vector<Source> &sources, bool all)
 		const uint64_t *const words = (const uint64_t *)mem::ptr(source.address & ~7u);
 		const uint32_t count = ((source.address & 7) + source.bytes + 7) / 8;
 		const uint32_t step = all || count <= SMALL ? 1 : count / SAMPLED;
-		for (uint32_t i = 0; i < count; i += step)
+		// The few that are compared are in a line each.
+		if (step > 1)
+			for (uint32_t i = 0; i < count; i += step)
+				x360_prefetch(&words[i]);
+		else
+			x360_prefetch_range(words, count * 8, X360_AHEAD_BYTES / X360_CACHE_LINE);
+		for (uint32_t i = 0; i < count; i += step) {
+			if (step == 1 && !(i % (X360_CACHE_LINE / 8)))
+				x360_prefetch(&words[i + X360_AHEAD_BYTES / 8]);
 			hash = mix(hash, words[i]);
+		}
 	}
 	return hash;
 }
