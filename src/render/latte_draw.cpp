@@ -591,6 +591,10 @@ bool screen_pass(const uint32_t *registers, uint64_t shader)
 		if (g_blur_frame != gpu_upload_frame()) {
 			g_blur_frame = gpu_upload_frame();
 			g_blur = registers[CB_COLOR0_BASE];
+			// With lava, the relief that lights shine on is kept there later in the frame. What the frame before left of
+			// it was taken for the blur, and the sky came out in one colour.
+			if (RenderSurface *const old = targets_find(g_blur))
+				targets_forget(old);
 		}
 		return true;
 	case BLUR_DRAW:

@@ -89,6 +89,8 @@ bool targets_hand_over(RenderSurface *from, RenderSurface *to);
 void targets_copy_read(RenderSurface *surface);
 // targets_hand_over for a `from` nothing draws to any more: drawing goes on with `to`.
 bool targets_rename(RenderSurface *from, RenderSurface *to);
+// Its picture is written over by something that isn't drawn here: there is none until it is cleared or drawn to.
+void targets_forget(RenderSurface *surface);
 // Shows the buffer, black for NULL, and ends the frame.
 void targets_present(RenderSurface *shown);
 

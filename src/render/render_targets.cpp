@@ -768,6 +768,15 @@ void targets_copy_read(RenderSurface *surface)
 	surface->recipe_reads |= 1u << surface->recipe_draw;
 }
 
+void targets_forget(RenderSurface *surface)
+{
+	if (targets_slot(surface) >= 0)
+		leave();
+	forget_resident(surface);
+	surface->stored = surface->cleared = surface->dirty = surface->lost = surface->from_memory = false;
+	surface->recipe = 0;
+}
+
 bool targets_rename(RenderSurface *from, RenderSurface *to)
 {
 	if (!alike(from, to))
