@@ -24,6 +24,8 @@ bool texture_cache_load(const LatteTextureInfo &info, XsdkTexture &texture);
 
 // Frees what no draw has read for a while, sooner if memory is short. Between frames, also in those that draw nothing.
 void texture_cache_trim(bool memory_short);
+// Frees all that this frame hasn't drawn and can be made again. Only once the GPU is done with what it was given.
+void texture_cache_empty();
 // At once, for memory something can't do without: textures that no frame the GPU may still be at has drawn.
 void texture_cache_make_room();
 // What the textures take of the GPU's memory.

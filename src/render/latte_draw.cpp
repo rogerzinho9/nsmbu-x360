@@ -181,7 +181,7 @@ bool make_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 struct KeptIndices {
 	Indices indices;
 	KeptPlace place;
-	uint64_t contents, sampled, checked;
+	uint64_t contents, sampled, checked, used;
 	// There was no room for indices from the file: till when they aren't read again.
 	uint64_t retry;
 	uint32_t same;
@@ -235,7 +235,8 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 		kept.made = false;
 		kept.same = 0;
 	}
-	if (fixed && kept.retry > frame)
+	const bool waits = fixed && kept.retry > frame;
+	if (waits && !streamed_quick())
 		return false;
 	const uint32_t from = fixed ? streamed_read(STREAMED_INDICES, address, bytes) : address;
 	const bool read = from && make_indices(registers, primitive, count, type, from, indices);
@@ -244,16 +245,16 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 		return false;
 	indices.total = (uint32_t)indices.values.size();
 	const uint64_t contents = fixed ? 0 : kept_hash(address, bytes, true);
-	kept.same = kept.contents == contents ? kept.same + 1 : 0;
+	kept.same = kept.contents == contents ? kept.same + (kept.used != frame) : 0;
+	kept.used = frame;
 	kept.contents = contents;
-	if ((!fixed && kept.same < SAME_TIMES) || !indices.total)
+	if ((!fixed && kept.same < SAME_TIMES) || !indices.total || waits)
 		return true;
 	const bool wide = indices.count > 65536;
 	const GpuUpload memory = kept_take(indices.total * (wide ? 4 : 2) + 2, kept.place);
 	if (!memory.words) {
-		// Reading them again each frame would take longer than one.
 		kept.retry = frame + FRAMES_PER_CHECK;
-		return !fixed;
+		return true;
 	}
 	indices.address = write_indices(indices, wide, memory);
 	kept.indices.xenos_primitive = indices.xenos_primitive;
@@ -612,6 +613,7 @@ void trace_draw(const uint32_t *registers, uint32_t primitive, uint32_t count, u
 	LOG("[trace] draw %u x%u to %08X depth %08X mask %X, view %.0f,%.0f %.0fx%.0f z %.2f..%.2f, scissor %u,%u-%u,%u", primitive,
 		count, color ? color->address : 0, depth ? depth->address : 0, mask, viewport.x, viewport.y, viewport.width,
 		viewport.height, viewport.min_depth, viewport.max_depth, left, top, right, bottom);
+	LOG("[trace]   mode %08X, offset %08X %08X", registers[0xA205], registers[0xA380], registers[0xA381]);
 	LOG("[trace]   ps %08X vs %08X, depth %08X blend %08X color %08X, textures %08X %08X %08X", registers[SQ_PGM_START_PS] << 8,
 		registers[SQ_PGM_START_VS] << 8, registers[DB_DEPTH_CONTROL], registers[CB_BLEND0_CONTROL], registers[CB_COLOR_CONTROL],
 		registers[TEXTURE_WORDS_PS + 2] << 8, registers[TEXTURE_WORDS_PS + 2 + WORDS_PER_RESOURCE] << 8,
@@ -756,41 +758,45 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	bool varies = false;
 	for (const VertexAttribute &attribute : attributes)
 		varies |= attribute.per_instance;
-	for (uint32_t instance = 0; instance < (varies ? instances : 1); instance++) {
-		const VertexStreams *made = nullptr;
-		if (!vertex_streams_make(registers, attributes, vertex->facts.inputs, { indices.first + base_vertex, indices.count },
-				instance, made)) {
-			g_totals.no_room++;
-			return;
+	const uint32_t drawn = varies ? instances : 1;
+	const VertexStreams *made = nullptr;
+	if (!vertex_streams_make(registers, attributes, vertex->facts.inputs, { indices.first + base_vertex, indices.count }, drawn,
+			made)) {
+		g_totals.no_room++;
+		return;
+	}
+	const VertexStreams &streams = *made;
+	debug_stage(STAGE_VERTICES);
+	if (g_trace) {
+		LOG("[trace]   %u instances", (unsigned)drawn);
+		for (const VertexAttribute &attribute : attributes)
+			LOG("[trace]   attribute %u: buffer %u, format %X, offset %u, endian %u", attribute.semantic, attribute.buffer,
+				(unsigned)attribute.format, (unsigned)attribute.offset, attribute.endian);
+		for (uint32_t stream = 0; stream < streams.count; stream++) {
+			const uint32_t *const words = (const uint32_t *)(PHYSICAL_VIEW + streams.streams[stream].address);
+			LOG("[trace]   stream %u, %u bytes: %08X %08X %08X %08X %08X %08X %08X %08X", (unsigned)stream,
+				(unsigned)streams.streams[stream].bytes, words[0], words[1], words[2], words[3], words[4], words[5], words[6],
+				words[7]);
 		}
-		const VertexStreams &streams = *made;
-		debug_stage(STAGE_VERTICES);
-		if (g_trace && instance == 0) {
-			for (const VertexAttribute &attribute : attributes)
-				LOG("[trace]   attribute %u: buffer %u, format %X, offset %u, endian %u", attribute.semantic, attribute.buffer,
-					(unsigned)attribute.format, (unsigned)attribute.offset, attribute.endian);
-			for (uint32_t stream = 0; stream < streams.count; stream++) {
-				const uint32_t *const words = (const uint32_t *)(PHYSICAL_VIEW + streams.streams[stream].address);
-				LOG("[trace]   stream %u, %u bytes: %08X %08X %08X %08X %08X %08X %08X %08X", (unsigned)stream,
-					(unsigned)streams.streams[stream].bytes, words[0], words[1], words[2], words[3], words[4], words[5], words[6],
-					words[7]);
-			}
-		}
-		const XsdkShader *const laid = shader_cache_laid_out(*vertex, streams.layout);
-		if (!laid) {
-			g_totals.no_shader++;
-			return;
-		}
-		d3d9_set_shaders(device, laid, &pixel->shader, nullptr);
-		d3d9_apply(device);
-		if (instance == 0) {
-			set_constants(registers, *vertex);
-			set_constants(registers, *pixel);
-			for (const BoundTexture &bound : textures)
-				xsdk_gpu_set_texture(bound.slot, &bound.texture, &bound.sampler);
-		}
-		for (uint32_t stream = 0; stream < streams.count; stream++)
+	}
+	const XsdkShader *const laid = shader_cache_laid_out(*vertex, streams.layout);
+	if (!laid) {
+		g_totals.no_shader++;
+		return;
+	}
+	d3d9_set_shaders(device, laid, &pixel->shader, nullptr);
+	d3d9_apply(device);
+	set_constants(registers, *vertex);
+	set_constants(registers, *pixel);
+	for (const BoundTexture &bound : textures)
+		xsdk_gpu_set_texture(bound.slot, &bound.texture, &bound.sampler);
+	for (uint32_t stream = 0; stream < streams.count; stream++)
+		if (stream != streams.per_instance)
 			xsdk_gpu_set_vertices(stream, streams.streams[stream].address, streams.streams[stream].bytes);
+	for (uint32_t instance = 0; instance < drawn; instance++) {
+		if (streams.per_instance != NO_STREAM)
+			xsdk_gpu_set_vertices(streams.per_instance, streams.streams[streams.per_instance].address + instance * streams.step,
+				streams.step);
 		if (!index_buffer) {
 			xsdk_gpu_draw(indices.xenos_primitive, count);
 		} else {
@@ -806,7 +812,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	}
 	g_totals.drawn++;
 	g_debug_counts.draws++;
-	g_debug_counts.vertices += indices.count;
+	g_debug_counts.vertices += indices.count * drawn;
 }
 
 void latte_draw_trace(bool on)

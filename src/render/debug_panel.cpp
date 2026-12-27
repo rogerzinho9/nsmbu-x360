@@ -21,7 +21,7 @@ uint64_t g_debug_gpu_waits, g_debug_reads;
 
 namespace {
 
-enum Shown { WHOLE, ONE_LINE, NOTHING, SHOWN_COUNT };
+enum Shown { NOTHING, WHOLE, ONE_LINE, SHOWN_COUNT };
 // A television may cut a twentieth of the picture off at each side.
 constexpr int32_t LEFT = 64, TOP = 36;
 constexpr uint32_t WHITE = 0xFFFFFFFF, GREEN = 0xFF60FF60, YELLOW = 0xFFFFE040, RED = 0xFFFF6050, SHADOW = 0xFF000000;
@@ -32,7 +32,7 @@ constexpr uint32_t WINDOWS_PER_LOG = 10;
 constexpr uint16_t BOTH_STICKS = INPUT_GAMEPAD_LEFT_THUMB | INPUT_GAMEPAD_RIGHT_THUMB;
 
 bool g_open;
-uint32_t g_shown = WHOLE;
+uint32_t g_shown = NOTHING;
 char g_first[64], g_rest[768];
 uint32_t g_color = WHITE;
 
@@ -50,12 +50,17 @@ uint64_t now()
 
 void read_buttons()
 {
-	static bool held;
+	static bool held, there[4];
+	static uint32_t looked_for;
 	bool pressed = false;
+	// Of the controllers that aren't there, one is asked for in a frame.
+	looked_for = (looked_for + 1) % 4;
 	for (uint32_t player = 0; player < 4; player++) {
+		if (!there[player] && player != looked_for)
+			continue;
 		INPUT_STATE state{};
-		if (XamInputGetState(player, 0, &state) == ERROR_SUCCESS)
-			pressed |= (state.gamepad.buttons & BOTH_STICKS) == BOTH_STICKS;
+		there[player] = XamInputGetState(player, 0, &state) == ERROR_SUCCESS;
+		pressed |= there[player] && (state.gamepad.buttons & BOTH_STICKS) == BOTH_STICKS;
 	}
 	if (pressed && !held)
 		g_shown = (g_shown + 1) % SHOWN_COUNT;

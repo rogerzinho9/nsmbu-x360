@@ -50,9 +50,10 @@ inline uint32_t latte_kept_slices(uint32_t dimension, uint32_t width, uint32_t h
 bool latte_texture_info(const uint32_t words[7], LatteTextureInfo &info);
 // False for a format the 360 lacks, or that isn't done here.
 bool latte_texture_format(uint32_t gx2_format, LatteTextureFormat &format);
-// Rows of one slice of a level, tightly packed, its units big-endian. guest_base is where guest address 0 is.
+// Rows of one slice of a level, tightly packed, its units big-endian: `count` of them from `first`, or all there are.
+// guest_base is where guest address 0 is.
 bool latte_texture_decode(const LatteTextureInfo &info, uint32_t level, uint32_t slice, const uint8_t *guest_base,
-	std::vector<uint8_t> &rows);
+	std::vector<uint8_t> &rows, uint32_t first = 0, uint32_t count = UINT32_MAX);
 // Decodes every level into a new texture. An array becomes a 3D texture, as the shaders sample it; both get the base
 // level only, all that Xenos's 3D textures have here. STATUS_NOT_SUPPORTED for what isn't done.
 // first: the largest level to take, for a smaller texture; more than 0 only for a 2D one that has it.

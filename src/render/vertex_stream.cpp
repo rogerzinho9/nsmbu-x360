@@ -247,7 +247,7 @@ bool fits_shorts(const VertexAttribute *attribute)
 		FORMATS[std::min<uint32_t>(attribute->format & 0x3F, 19)].bits[0] <= 10;
 }
 
-// Vectors of floats or 16-bit numbers for these attributes, count of each.
+// Vectors of floats or 16-bit numbers for these attributes, count of each: the vertices from first on, or each instance's.
 bool convert(const uint32_t *registers, const std::vector<Converted> &items, uint32_t first, uint32_t count,
 	bool every_vertex, VertexStreams &streams, uint32_t stream)
 {
@@ -267,7 +267,8 @@ bool convert(const uint32_t *registers, const std::vector<Converted> &items, uin
 		const float steps = signs ? 32767.0f : 65535.0f;
 		for (uint32_t vertex = 0; vertex < count; vertex++) {
 			float value[4] = { 0, 0, 0, 1 };
-			const uint64_t at = attribute ? (uint64_t)(first + vertex) * stride + attribute->offset : 0;
+			const uint32_t element = every_vertex || !attribute ? first + vertex : vertex / attribute->divisor;
+			const uint64_t at = attribute ? (uint64_t)element * stride + attribute->offset : 0;
 			if (buffer && buffer[0] && at + 1 <= bytes)
 				read_floats((const uint8_t *)mem::ptr(g_read_from[attribute->buffer] + (uint32_t)at), *attribute, value);
 			volatile uint32_t *const output = memory.words + (vertex * size + place) / 4;
@@ -337,10 +338,12 @@ bool vertex_attributes(const uint32_t *registers, std::vector<VertexAttribute> &
 namespace {
 
 bool copy_streams(const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
-	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance, VertexStreams &streams)
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instances, VertexStreams &streams)
 {
 	memset(streams.layout.strides, 0, sizeof streams.layout.strides);
 	streams.count = 0;
+	streams.per_instance = NO_STREAM;
+	streams.step = 0;
 	streams.layout.elements.resize(inputs.size());
 	// Compared as bytes, padding too.
 	memset(streams.layout.elements.data(), 0, inputs.size() * sizeof(XsdkVertexElement));
@@ -394,11 +397,12 @@ bool copy_streams(const uint32_t *registers, const std::vector<VertexAttribute> 
 			return false;
 	}
 	if (!constant.empty()) {
-		// One element every vertex reads: a stride of 0.
+		// One element every vertex of an instance reads: a stride of 0.
 		const uint32_t stream = streams.count++;
-		const uint32_t divisor = constant[0].attribute ? constant[0].attribute->divisor : 1;
-		if (!convert(registers, constant, instance / divisor, 1, false, streams, stream))
+		if (!convert(registers, constant, 0, instances, false, streams, stream))
 			return false;
+		streams.per_instance = stream;
+		streams.step = streams.streams[stream].bytes / instances;
 	}
 	return true;
 }
@@ -413,14 +417,26 @@ enum : uint32_t {
 	KEPT_SPARE_MB = 28,
 	KEPT_LARGEST_BYTES = 6 << 20,
 	IDLE_FRAMES = 30,
+	// What draws read of each part is counted over this many frames. Once the parts take this much, those little is read
+	// of are given up, and that little is copied again next to other vertices: a few that stay would hold on to all of a
+	// part, and a world map's second visit had 30 MB of such parts and no room for the 8 MB it draws.
+	READ_FRAMES = 8,
+	SPARSE_FROM_BYTES = 12 << 20,
+	MOVED_MOST_BYTES = 256 << 10,
+	// Only the GPU still reads a part that was given up.
+	GIVEN_UP_FRAMES = GPU_UPLOAD_FRAMES + 1,
 	// Not drawn for this long, a part's memory goes back; and how long none is asked for after there was none.
 	UNUSED_FRAMES = 300,
 	NO_MEMORY_FRAMES = 60,
+	// The file's blocks are in memory: trying again costs little.
+	QUICK_RETRY_FRAMES = 8,
 	// The same when memory is short, as when a course loads after the map: only what the GPU may still read stays.
 	UNUSED_FRAMES_SHORT = 8,
 	KEPT_ALIGNMENT = 32,
-	// A draw whose vertices are the same a second time is taken to stay so.
+	// A draw whose vertices are the same for this many frames after the first is taken to stay so. Each time they change
+	// after all, it takes twice as many: a copy that is kept is of no use then, and its room comes back only with the part's.
 	SAME_TIMES = 2,
+	SAME_DOUBLES = 6,
 	// How often all of a kept draw's vertices are compared, and the words compared at every other draw.
 	FRAMES_PER_CHECK = 16,
 	SAMPLED = 8,
@@ -440,9 +456,16 @@ struct Kept {
 	uint64_t contents, sampled, checked, used;
 	// There was no room for vertices from the file: till when they aren't read again, as that takes longer than a frame.
 	uint64_t retry;
-	uint32_t same;
+	uint32_t same, changed;
+	// What its streams take while they are kept.
+	uint32_t bytes;
+	// The last count it is in.
+	uint32_t counted;
 	// The parts its streams are in, a bit each; 0 while it isn't kept.
 	uint64_t parts;
+	// Its streams are in the frame's own memory, good for what is drawn again from the same while this is
+	// gpu_upload_round(). 0 for none.
+	uint64_t round;
 };
 
 std::unordered_map<uint64_t, Kept> g_kept;
@@ -452,11 +475,16 @@ struct Part {
 	// Times it was emptied, and the last frame it was read.
 	uint32_t generation;
 	uint64_t frame;
+	// What was read of it since the count began, each draw's once.
+	uint32_t read;
+	bool given_up;
 };
 Part g_parts[KEPT_PARTS];
 uint32_t g_part_count, g_part, g_part_used, g_kept_kicks;
 // The parts taken from since it was last cleared.
 uint64_t g_parts_taken;
+// The count of what is read that is going on: 0 is none.
+uint32_t g_read_count = 1;
 uint64_t g_no_memory_till;
 VertexTotals g_vertex_totals;
 
@@ -465,7 +493,7 @@ VertexTotals g_vertex_totals;
 struct KnownDraw {
 	const std::vector<uint8_t> *inputs;
 	VertexRange range;
-	uint32_t instance, erased, buffer_count;
+	uint32_t instances, erased, buffer_count;
 	uint32_t buffers[GUEST_BUFFERS][4];
 	std::vector<VertexAttribute> attributes;
 	Kept *kept;
@@ -500,6 +528,48 @@ void empty_part(uint32_t index)
 	std::erase_if(g_kept, [&](const auto &item) { return item.second.parts >> index & 1; });
 	g_erased++;
 	g_parts[index].generation++;
+	g_parts[index].read = 0;
+	g_parts[index].given_up = false;
+}
+
+void free_part(uint32_t index)
+{
+	Part &part = g_parts[index];
+	empty_part(index);
+	xsdk_gpu_free(part.words);
+	g_vertex_totals.bytes -= part.bytes;
+	part.words = nullptr;
+	// So that nothing is put there, if it is the one being filled.
+	part.bytes = 0;
+}
+
+bool idle(const Part &part, uint64_t frame)
+{
+	return part.frame + (part.given_up ? GIVEN_UP_FRAMES : IDLE_FRAMES) <= frame;
+}
+
+// Gives up the parts the least is read of, a little at a time.
+void give_up_sparse(uint64_t frame)
+{
+	uint32_t moved = 0;
+	while (g_vertex_totals.bytes >= SPARSE_FROM_BYTES) {
+		Part *least = nullptr;
+		for (uint32_t i = 0; i < g_part_count; i++) {
+			Part &part = g_parts[i];
+			if (i != g_part && part.words && !part.given_up && !idle(part, frame) && part.read < part.bytes / 2 &&
+				(!least || part.read < least->read))
+				least = &part;
+		}
+		if (!least || (moved && moved + least->read > MOVED_MOST_BYTES))
+			break;
+		moved += least->read;
+		empty_part((uint32_t)(least - g_parts));
+		least->given_up = true;
+		g_vertex_totals.given_up++;
+	}
+	for (uint32_t i = 0; i < g_part_count; i++)
+		g_parts[i].read = 0;
+	g_read_count++;
 }
 
 bool may_take(uint32_t bytes)
@@ -516,13 +586,15 @@ bool next_part(uint32_t size)
 	while (place < g_part_count && g_parts[place].words)
 		place++;
 	if (place < KEPT_PARTS && may_take(bytes)) {
-		volatile uint32_t *const words = xsdk_gpu_alloc(bytes);
+		volatile uint32_t *words = xsdk_gpu_alloc(bytes);
+		if (!words && guest_memory_make_room())
+			words = xsdk_gpu_alloc(bytes);
 		if (!words)
 			g_no_memory_till = gpu_upload_frame() + NO_MEMORY_FRAMES;
 		if (words) {
 			g_part = place;
 			g_part_count = std::max(g_part_count, place + 1);
-			g_parts[g_part] = { words, bytes, g_parts[g_part].generation, gpu_upload_frame() };
+			g_parts[g_part] = { words, bytes, g_parts[g_part].generation, gpu_upload_frame(), 0, false };
 			g_vertex_totals.bytes += bytes;
 			g_part_used = 0;
 			return true;
@@ -530,7 +602,7 @@ bool next_part(uint32_t size)
 	}
 	uint32_t oldest = KEPT_PARTS;
 	for (uint32_t i = 0; i < g_part_count; i++)
-		if (g_parts[i].words && g_parts[i].bytes >= size && g_parts[i].frame + IDLE_FRAMES <= gpu_upload_frame() &&
+		if (g_parts[i].words && g_parts[i].bytes >= size && idle(g_parts[i], gpu_upload_frame()) &&
 			(oldest == KEPT_PARTS || g_parts[i].frame < g_parts[oldest].frame))
 			oldest = i;
 	if (oldest == KEPT_PARTS)
@@ -571,15 +643,21 @@ GpuUpload take_kept(uint32_t bytes)
 GpuUpload kept_take(uint32_t bytes, KeptPlace &place)
 {
 	const GpuUpload taken = take_kept(bytes);
-	place = { g_part, g_parts[g_part].generation };
+	place = { g_part, g_parts[g_part].generation, bytes, g_read_count };
+	if (taken.words)
+		g_parts[g_part].read += bytes;
 	return taken;
 }
 
-bool kept_there(const KeptPlace &place)
+bool kept_there(KeptPlace &place)
 {
-	if (g_parts[place.part].generation != place.generation)
+	Part &part = g_parts[place.part];
+	if (part.generation != place.generation)
 		return false;
-	g_parts[place.part].frame = gpu_upload_frame();
+	if (place.counted != g_read_count)
+		part.read += place.bytes;
+	place.counted = g_read_count;
+	part.frame = gpu_upload_frame();
 	return true;
 }
 
@@ -605,10 +683,10 @@ bool same_attribute(const VertexAttribute &a, const VertexAttribute &b)
 }
 
 bool known_draw(const KnownDraw &known, const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
-	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance)
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instances)
 {
 	if (known.inputs != &inputs || known.range.first != range.first || known.range.count != range.count ||
-		known.instance != instance ||
+		known.instances != instances ||
 		!std::equal(known.attributes.begin(), known.attributes.end(), attributes.begin(), attributes.end(), same_attribute))
 		return false;
 	for (uint32_t i = 0; i < known.buffer_count; i++) {
@@ -621,9 +699,9 @@ bool known_draw(const KnownDraw &known, const uint32_t *registers, const std::ve
 }
 
 void remember(KnownDraw &known, Kept &kept, const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
-	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance)
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instances)
 {
-	known = { &inputs, range, instance, g_erased, 0, {}, attributes, &kept };
+	known = { &inputs, range, instances, g_erased, 0, {}, attributes, &kept };
 	uint32_t buffers = 0;
 	for (const VertexAttribute &attribute : attributes) {
 		if (buffers >> attribute.buffer & 1)
@@ -637,9 +715,14 @@ void remember(KnownDraw &known, Kept &kept, const uint32_t *registers, const std
 
 void use(Kept &kept, uint64_t frame)
 {
+	const uint32_t read = kept.counted != g_read_count ? kept.bytes : 0;
+	kept.counted = g_read_count;
 	kept.used = frame;
-	for (uint64_t left = kept.parts; left; left &= left - 1)
-		g_parts[std::countr_zero(left)].frame = frame;
+	for (uint64_t left = kept.parts; left; left &= left - 1) {
+		Part &part = g_parts[std::countr_zero(left)];
+		part.frame = frame;
+		part.read += read;
+	}
 	g_vertex_totals.kept++;
 }
 
@@ -648,17 +731,21 @@ void use(Kept &kept, uint64_t frame)
 void vertex_stream_trim(bool memory_short)
 {
 	const uint64_t frame = gpu_upload_frame(), unused = memory_short ? UNUSED_FRAMES_SHORT : UNUSED_FRAMES;
+	if (frame % READ_FRAMES == 0)
+		give_up_sparse(frame);
 	for (uint32_t i = 0; i < g_part_count; i++) {
 		Part &part = g_parts[i];
-		if (!part.words || part.frame + unused > frame)
+		if (!part.words || part.frame + (part.given_up ? GIVEN_UP_FRAMES : unused) > frame)
 			continue;
-		empty_part(i);
-		xsdk_gpu_free(part.words);
-		g_vertex_totals.bytes -= part.bytes;
-		part.words = nullptr;
-		// So that nothing is put there, if it is the one being filled.
-		part.bytes = 0;
+		free_part(i);
 	}
+}
+
+void vertex_stream_empty()
+{
+	for (uint32_t i = 0; i < g_part_count; i++)
+		if (g_parts[i].words && g_parts[i].frame != gpu_upload_frame())
+			free_part(i);
 }
 
 uint32_t vertex_stream_kept_bytes() { return g_vertex_totals.bytes; }
@@ -666,27 +753,26 @@ uint32_t vertex_stream_kept_bytes() { return g_vertex_totals.bytes; }
 VertexTotals vertex_stream_totals()
 {
 	const VertexTotals totals = g_vertex_totals;
-	g_vertex_totals.kept = g_vertex_totals.copied = 0;
+	g_vertex_totals.kept = g_vertex_totals.copied = g_vertex_totals.from_file = g_vertex_totals.given_up = 0;
 	return totals;
 }
 
 bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttribute> &attributes,
-	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instance, const VertexStreams *&streams)
+	const std::vector<uint8_t> &inputs, VertexRange range, uint32_t instances, const VertexStreams *&streams)
 {
 	const uint64_t frame = gpu_upload_frame();
 	const uint32_t place = (uint32_t)(mix(mix((uintptr_t)&inputs, (uint64_t)range.first << 32 | range.count),
 		registers[ATTRIBUTE_BUFFERS + (attributes.empty() ? 0 : attributes[0].buffer) * WORDS_PER_RESOURCE]) >> (32 - KNOWN_BITS)) &
 		((1u << KNOWN_BITS) - 1);
 	KnownDraw &known = g_known[place];
-	if (known.kept && known.erased == g_erased && known.kept->parts && known_draw(known, registers, attributes, inputs, range, instance)) {
+	if (known.kept && known.erased == g_erased && known.kept->parts && known_draw(known, registers, attributes, inputs, range, instances)) {
 		use(*known.kept, frame);
 		streams = &known.kept->streams;
 		return true;
 	}
-	static VertexStreams copied;
 	static std::vector<Source> sources;
 	sources.clear();
-	uint64_t key = mix(mix(range.first, range.count), instance);
+	uint64_t key = mix(mix(range.first, range.count), instances);
 	uint32_t buffers = 0;
 	// Buffers whose vertices are in a file, never change, and are only read to be kept.
 	struct Fixed {
@@ -709,8 +795,9 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 				const uint32_t bit = 1u << attribute.buffer;
 				if (buffer[0] && !(buffers & bit)) {
 					const bool one = attribute.per_instance || !stride;
-					const uint64_t begin = one ? (uint64_t)(instance / attribute.divisor) * stride : (uint64_t)range.first * stride;
-					const uint64_t whole = buffer[1] + 1ull, wanted = one ? std::max<uint32_t>(stride, 16) : range.count * stride;
+					const uint64_t begin = one ? 0 : (uint64_t)range.first * stride;
+					const uint64_t whole = buffer[1] + 1ull;
+					const uint64_t wanted = one ? std::max<uint64_t>((uint64_t)instances * stride, 16) : (uint64_t)range.count * stride;
 					g_read_from[attribute.buffer] = buffer[0];
 					if (begin < whole) {
 						const uint32_t given = (uint32_t)std::min(whole - begin, wanted);
@@ -731,11 +818,12 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 	const auto [found, fresh] = g_kept.try_emplace(key);
 	Kept &kept = found->second;
 	if (fresh) {
-		kept.same = 0;
+		kept.same = kept.changed = 0;
 		kept.contents = 0;
 		kept.parts = 0;
 		kept.used = 0;
 		kept.retry = 0;
+		kept.round = 0;
 	}
 	if (kept.parts) {
 		const bool check = kept.checked + FRAMES_PER_CHECK <= frame;
@@ -745,15 +833,24 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 				kept.checked = frame;
 			use(kept, frame);
 			if (kept.sources.empty())
-				remember(known, kept, registers, attributes, inputs, range, instance);
+				remember(known, kept, registers, attributes, inputs, range, instances);
 			streams = &kept.streams;
 			return true;
 		}
 		// Its old copy may be waiting to be drawn, so it stays till its part is emptied.
 		kept.parts = 0;
 		kept.same = 0;
+		kept.changed = std::min<uint32_t>(kept.changed + 1, SAME_DOUBLES);
 	}
-	if (!fixed.empty() && kept.retry > frame)
+	const uint64_t contents = hash_sources(sources, true);
+	if (kept.round == gpu_upload_round() && kept.contents == contents) {
+		kept.used = frame;
+		g_vertex_totals.kept++;
+		streams = &kept.streams;
+		return true;
+	}
+	const bool waits = !fixed.empty() && kept.retry > frame;
+	if (waits && !streamed_quick())
 		return false;
 	for (const Fixed &item : fixed) {
 		const uint32_t read = streamed_read(item.buffer, g_read_from[item.buffer] + item.begin, item.bytes);
@@ -761,35 +858,44 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 			return false;
 		g_read_from[item.buffer] = read - item.begin;
 	}
-	const uint64_t contents = hash_sources(sources, true);
-	kept.same = kept.contents == contents ? kept.same + 1 : 0;
+	// A model drawn for its shadow, its reflection and itself is the same in all three, and another in the next frame.
+	kept.same = kept.contents == contents ? kept.same + (kept.used != frame) : 0;
 	kept.contents = contents;
 	kept.used = frame;
 	g_vertex_totals.copied++;
-	if (kept.same >= SAME_TIMES || (!fixed.empty() && sources.empty())) {
+	g_vertex_totals.from_file += !fixed.empty();
+	if (!waits && (kept.same >= SAME_TIMES << kept.changed || (!fixed.empty() && sources.empty()))) {
 		// Emptying a part takes entries out of the table, but never this one, which is in none.
 		g_take = take_kept;
 		g_parts_taken = 0;
-		const bool made = copy_streams(registers, attributes, inputs, range, instance, kept.streams);
+		const bool made = copy_streams(registers, attributes, inputs, range, instances, kept.streams);
 		g_take = gpu_upload_take;
-		streamed_done();
 		if (made) {
+			streamed_done();
 			kept.parts = g_parts_taken;
+			kept.counted = g_read_count;
+			kept.bytes = 0;
+			for (uint32_t i = 0; i < kept.streams.count; i++)
+				kept.bytes += kept.streams.streams[i].bytes;
+			for (uint64_t left = kept.parts; left; left &= left - 1)
+				g_parts[std::countr_zero(left)].read += kept.bytes;
 			kept.sources = sources;
 			kept.sampled = hash_sources(sources, false);
 			// Spread, so they aren't all compared in one frame.
 			kept.checked = frame - key % FRAMES_PER_CHECK;
+			kept.round = 0;
 			streams = &kept.streams;
 			return true;
 		}
 		kept.same = 0;
-		if (!fixed.empty()) {
-			kept.retry = frame + NO_MEMORY_FRAMES;
-			return false;
-		}
+		// Copied for this frame then, as those after will be for a while.
+		if (!fixed.empty())
+			kept.retry = frame + (streamed_quick() ? QUICK_RETRY_FRAMES : NO_MEMORY_FRAMES);
 	}
-	streams = &copied;
-	const bool made = copy_streams(registers, attributes, inputs, range, instance, copied);
+	const uint64_t round = gpu_upload_round();
+	const bool made = copy_streams(registers, attributes, inputs, range, instances, kept.streams);
+	kept.round = made && round == gpu_upload_round() ? round : 0;
+	streams = &kept.streams;
 	streamed_done();
 	return made;
 }

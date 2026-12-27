@@ -213,10 +213,11 @@ EDITS["src/mods/guest_mem.cpp"] = [(r"constexpr uint32_t %s = [^;]+;" % name, "c
 EDITS["src/gx2/draw_runs.h"] = [(r"constexpr uint32 kIndexScratchBytes = [^;]+;", "constexpr uint32 kIndexScratchBytes = 1 << 20;")]
 # Saves are in a package, which keeps what is written once it is flushed.
 EDITS["src/hle/fs.cpp"] = [
-    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n#include "save_x360.h"\n#include "sound_stream.h"\n'),
+    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "file_reads.h"\n#include "guest_memory.h"\n#include "save_x360.h"\n#include "sound_stream.h"\n'),
     # The sound archive's files, whose sounds stay in them.
     (r'    FILE\* f = fopen\(hp\.c_str\(\), m\.c_str\(\)\);\n',
-     "    FILE* f = fopen(hp.c_str(), m.c_str());\n    sound_stream_opened(hp, f);\n"),
+     "    FILE* f = fopen(hp.c_str(), m.c_str());\n    if (m[0] == 'r') file_reads_whole(f);\n    sound_stream_opened(hp, f);\n"),
+    (r"        fclose\(it->second\.f\);\n", "        file_reads_closing(it->second.f, it->second.path);\n        fclose(it->second.f);\n"),
     # The kernel fails a read into pages without memory, and a write from them; the game's own touch of them gets them some.
     (r"    if \(host::file_seek\(f, pos, SEEK_SET\) != 0\) return 0;\n    size_t n;\n",
      "    if (host::file_seek(f, pos, SEEK_SET) != 0) return 0;\n"
@@ -229,7 +230,7 @@ EDITS["src/hle/fs.cpp"] = [
 # Both ways to read a file.
 EDITS["src/hle/fs.cpp"] += [
     (r"n = fread\(mem::ptr\(dst\), 1, \(size_t\)size \* count, f\);(?=\n    \}\n    %s)" % after,
-     "if (!sound_stream_read(f, dst, (size_t)size * count, &n)) n = fread(mem::ptr(dst), 1, (size_t)size * count, f);")
+     "if (!sound_stream_read(f, dst, (size_t)size * count, &n)) n = file_reads_read(mem::ptr(dst), (size_t)size * count, f);")
     for after in (r"return", r"ret\(")]
 EDITS["src/gx2/gx2_core.cpp"] += [
     (r"static void apply_regs\(uint32 first, const uint32\* v, uint32 n\) \{.*?\n\}\n",
@@ -248,10 +249,18 @@ EDITS["src/gx2/gx2_core.cpp"] += [
 
 # How long the render thread has nothing to do, for the panel (src/render/debug_panel.h).
 EDITS["src/gx2/gx2_core.cpp"] += [
-    (r'#include "vsync_pacing\.h"\n', '#include "vsync_pacing.h"\n#include "debug_panel.h"\n'),
+    (r'#include "vsync_pacing\.h"\n', '#include "vsync_pacing.h"\n#include "debug_panel.h"\n#include "guest_memory.h"\n#include "render_idle.h"\n'),
     (r"(                    g_q_cv\.wait\(lk, \[\] \{ return !g_q_pending\.empty\(\); \}\);\n)",
      r"""                    const uint64_t slept = rprof::now_ns();
-                    g_q_cv.wait(lk, [] { return !g_q_pending.empty(); });
+                    while (!g_q_cv.wait_for(lk, std::chrono::milliseconds(10), [] { return !g_q_pending.empty(); })) {
+                        if (!guest_memory_asked()) continue;
+                        lk.unlock();
+                        {
+                            std::unique_lock<std::recursive_mutex> drawing(g_exec_mutex, std::try_to_lock);
+                            if (drawing) x360_render_idle();
+                        }
+                        lk.lock();
+                    }
                     g_debug_waited_for_game += rprof::now_ns() - slept;
 """),
 ]

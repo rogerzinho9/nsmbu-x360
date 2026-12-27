@@ -128,6 +128,21 @@ void read_ahead()
 	}
 }
 
+// Once nobody reads into them or from them.
+void free_blocks(std::unique_lock<std::mutex> &lock)
+{
+	if (!g_memory)
+		return;
+	g_center_known = false;
+	g_changed.wait(lock, [] { return !g_loading_ahead && !g_waiting; });
+	if (!g_memory)
+		return;
+	streamed_host_free(g_memory);
+	g_memory = nullptr;
+	g_block_count = 0;
+	std::fill_n(g_blocks, BLOCKS_MOST, Block{});
+}
+
 bool open()
 {
 	if (g_opened)
@@ -209,6 +224,12 @@ uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes)
 	return good ? (uint32_t)(uintptr_t)to : 0;
 }
 
+bool streamed_quick()
+{
+	const std::unique_lock<std::mutex> lock(g_mutex);
+	return g_memory;
+}
+
 void streamed_done()
 {
 	constexpr size_t KEPT_WORDS = (64 << 10) / sizeof(uint64_t);
@@ -223,12 +244,13 @@ void streamed_end_frame(bool memory_short)
 	g_frame++;
 	if (!g_memory || (!memory_short && g_frame - g_last_read < GONE_FRAMES))
 		return;
-	g_center_known = false;
-	g_changed.wait(lock, [] { return !g_loading_ahead; });
-	streamed_host_free(g_memory);
-	g_memory = nullptr;
-	g_block_count = 0;
-	std::fill_n(g_blocks, BLOCKS_MOST, Block{});
+	free_blocks(lock);
+}
+
+void streamed_give_back()
+{
+	std::unique_lock<std::mutex> lock(g_mutex);
+	free_blocks(lock);
 }
 
 void streamed_log_use()

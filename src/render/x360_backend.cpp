@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -12,10 +13,12 @@
 #include "core/runtime.h"
 #include "d3d9_device.h"
 #include "debug_panel.h"
+#include "file_reads.h"
 #include "gfx/renderer.h"
 #include "gx2/gx2.h"
 #include "latte_draw.h"
 #include "latte_texture.h"
+#include "render_idle.h"
 #include "render_targets.h"
 #include "shader_cache.h"
 #include "fault_log.h"
@@ -23,15 +26,17 @@
 #include "gpu_upload.h"
 #include "shader_pack.h"
 #include "streamed_data.h"
+#include "streamed_data_host.h"
 #include "texture_cache.h"
 #include "vertex_stream.h"
+#include "xsdk/gpu.h"
 
 namespace {
 
 constexpr uint32_t kScanGamePad = 4;
 // tools/make_shader_pack.py's.
 constexpr const char *kShaderPack = "game:\\shaders.bin";
-constexpr uint64_t kFramesPerReport = 120;
+constexpr uint64_t kFramesPerReport = 600;
 // GX2_INVALIDATE_TEXTURE and GX2_INVALIDATE_SHADER.
 constexpr uint32_t kInvalidateTextures = 2, kInvalidateShaders = 8;
 
@@ -74,6 +79,12 @@ RenderSurface *color_surface(uint32_t buffer)
 
 void init()
 {
+	guest_memory_on_short(streamed_give_back);
+	// The runtime's and the renderer's own memory too: an exception here loses the frame.
+	std::set_new_handler([] {
+		if (!guest_memory_make_room())
+			throw std::bad_alloc();
+	});
 	const NTSTATUS status = d3d9_device_open(&g_device);
 	if (!NT_SUCCESS(status))
 		throw std::runtime_error("d3d9_device_open failed; see the lines above");
@@ -81,7 +92,7 @@ void init()
 		throw std::runtime_error("no memory for the renderer's own shaders and vertices");
 	debug_panel_open();
 	LOG("[x360] %s: %s", kShaderPack,
-		shader_pack_open(kShaderPack) ? "the optimised shaders are used" : "not there, so shaders are made as they come");
+		shader_pack_open(kShaderPack, streamed_host_memory) ? "the optimised shaders are used" : "not there, so shaders are made as they come");
 	LOG("[x360] display %ux%u", (unsigned)g_device.width, (unsigned)g_device.height);
 }
 
@@ -167,14 +178,26 @@ void report()
 		totals.odd_primitive, (unsigned long long)g_surface_copies_skipped);
 	g_surface_copies_skipped = 0;
 	const VertexTotals vertices = vertex_stream_totals();
-	LOG("[x360] vertices: %u draws kept, %u copied, %u KB kept", vertices.kept, vertices.copied, vertices.bytes >> 10);
+	LOG("[x360] vertices: %u draws kept, %u copied, %u of them with the map's file, %u KB kept, %u parts given up",
+		vertices.kept, vertices.copied, vertices.from_file, vertices.bytes >> 10, vertices.given_up);
 	texture_cache_log_use();
 	streamed_log_use();
+	file_reads_log_use();
+	shader_cache_log_use();
 	guest_memory_log_use();
 	const struct mallinfo heap = mallinfo();
 	LOG("[x360] buffers drawn to: %u KB; upload: %u KB at most; host heap: %u KB, %u KB of it free; faults put right: %u",
 		targets_bytes() >> 10, gpu_upload_most() >> 10, (unsigned)heap.arena >> 10, (unsigned)heap.fordblks >> 10,
 		fault_log_repaired());
+}
+
+void trim(bool memory_short)
+{
+	texture_cache_trim(memory_short);
+	vertex_stream_trim(memory_short);
+	streamed_end_frame(memory_short);
+	targets_trim(memory_short);
+	guest_memory_trimmed();
 }
 
 void swap()
@@ -186,12 +209,7 @@ void swap()
 	targets_present(g_shown ? targets_find(g_shown) : nullptr);
 	debug_panel_end_frame((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
 		std::chrono::steady_clock::now() - begin).count());
-	const bool memory_short = guest_memory_short();
-	texture_cache_trim(memory_short);
-	vertex_stream_trim(memory_short);
-	streamed_end_frame(memory_short);
-	targets_trim();
-	guest_memory_trimmed();
+	trim(guest_memory_short());
 	render::note_host_present();
 	debug_stage(STAGE_SHOW);
 	if (frame == 1 || frame % kFramesPerReport == 0)
@@ -266,6 +284,19 @@ render::Backend make_backend()
 	return backend;
 }
 
+}
+
+void x360_render_idle()
+{
+	constexpr uint32_t TIMEOUT_MS = 500;
+	if (!guest_memory_asked() || !g_frames.load())
+		return;
+	if (NT_SUCCESS(xsdk_gpu_wait(xsdk_gpu_fence(), TIMEOUT_MS))) {
+		texture_cache_empty();
+		vertex_stream_empty();
+		targets_trim(true);
+	}
+	guest_memory_trimmed();
 }
 
 namespace render {

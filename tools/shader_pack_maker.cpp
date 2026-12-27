@@ -1,11 +1,16 @@
 // Compiles the shaders of a list, optimised, for tools/make_shader_pack.py, which joins what several of these write.
 //
-// usage: shader_pack_maker LIST VARIANTS START STEP OUTPUT
+// usage: shader_pack_maker LIST VARIANTS START STEP OUTPUT RECORDS
+//        shader_pack_maker join OUTPUT RECORDS PART...
 // LIST is tools/list_shaders.py's. VARIANTS has a line for each way the game was seen to use a shader:
 // "hash pixel alpha dimensions interpolators sizes fixed", as shader_cache.cpp logs it.
-// OUTPUT: for each compiled shader, its SPIR-V's hash, 2 words, its record's number of words, and them; little-endian.
+// OUTPUT: for each compiled shader and each known one (shader_pack.h), RecordHead and its record's words, in the PC's order.
+// RECORDS: the compiled ones of earlier runs, which aren't compiled again; join adds the new ones. It then writes the pack,
+// and reads it back.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -83,14 +88,219 @@ std::vector<uint32_t> optimised(const LatteShaderKey &key, const uint32_t *regis
 	return status ? std::vector<uint32_t>() : record;
 }
 
+struct RecordHead {
+	uint64_t hash;
+	// The shader's in the list, so that alike ones end up next to each other.
+	uint32_t known, number, words;
+	uint32_t zero;
+};
+struct Record {
+	RecordHead head;
+	std::vector<uint32_t> words;
+};
+
+std::vector<Record> read_records(const char *path)
+{
+	std::vector<Record> all;
+	FILE *const file = fopen(path, "rb");
+	Record record;
+	while (file && fread(&record.head, sizeof record.head, 1, file) == 1) {
+		record.words.resize(record.head.words);
+		if (fread(record.words.data(), 4, record.words.size(), file) != record.words.size())
+			break;
+		all.push_back(record);
+	}
+	if (file)
+		fclose(file);
+	return all;
+}
+
+void write_record(FILE *file, uint64_t hash, bool known, uint32_t number, const std::vector<uint32_t> &words)
+{
+	const RecordHead head = { hash, known, number, (uint32_t)words.size(), 0 };
+	fwrite(&head, sizeof head, 1, file);
+	fwrite(words.data(), 4, words.size(), file);
+}
+
+std::vector<uint8_t> lz4_pack(const std::vector<uint8_t> &in)
+{
+	constexpr int LEAST = 4, FARTHEST = 65535, TRIES = 4096, HASH_BITS = 15;
+	const int size = (int)in.size();
+	std::vector<int> heads(1 << HASH_BITS, -1), before(in.size(), -1);
+	std::vector<uint8_t> out;
+	const auto place = [&](int at) {
+		uint32_t word;
+		memcpy(&word, &in[at], 4);
+		return word * 2654435761u >> (32 - HASH_BITS);
+	};
+	const auto add = [&](int at) {
+		if (at + LEAST <= size)
+			before[at] = heads[place(at)], heads[place(at)] = at;
+	};
+	const auto longest = [&](int at, int &from) {
+		int best = 0;
+		if (at + LEAST > size)
+			return 0;
+		int tries = TRIES;
+		for (int i = heads[place(at)]; i >= 0 && at - i <= FARTHEST && tries--; i = before[i]) {
+			int length = 0;
+			while (at + length < size && in[i + length] == in[at + length])
+				length++;
+			if (length > best)
+				best = length, from = i;
+		}
+		return best >= LEAST ? best : 0;
+	};
+	const auto more = [&](int count) {
+		for (count -= 15; count >= 0; count -= 255)
+			out.push_back((uint8_t)std::min(count, 255));
+	};
+	int literals = 0;
+	const auto sequence = [&](int at, int match, int from) {
+		out.push_back((uint8_t)(std::min(at - literals, 15) << 4 | (match ? std::min(match - LEAST, 15) : 0)));
+		more(at - literals);
+		out.insert(out.end(), in.begin() + literals, in.begin() + at);
+		if (match) {
+			out.push_back((uint8_t)(at - from));
+			out.push_back((uint8_t)((at - from) >> 8));
+			more(match - LEAST);
+		}
+		literals = at + match;
+	};
+	for (int at = 0; at < size;) {
+		int from = 0, next = 0;
+		const int match = longest(at, from);
+		add(at);
+		if (!match || longest(at + 1, next) > match + 1) {
+			at++;
+			continue;
+		}
+		sequence(at, match, from);
+		for (int i = at + 1; i < at + match; i++)
+			add(i);
+		at += match;
+	}
+	if (literals < size)
+		sequence(size, 0, 0);
+	return out;
+}
+
+bool write_pack(const std::string &path, const std::vector<ShaderPlace> &places, const std::vector<ShaderPlace> &known,
+	const std::vector<ShaderChunk> &chunks, const std::vector<uint8_t> &packed, bool swapped)
+{
+	FILE *const file = fopen(path.c_str(), "wb");
+	if (!file)
+		return false;
+	const auto word = [&](uint32_t value) {
+		value = swapped ? __builtin_bswap32(value) : value;
+		fwrite(&value, 4, 1, file);
+	};
+	const auto table = [&](const std::vector<ShaderPlace> &items) {
+		for (const ShaderPlace &item : items) {
+			const uint64_t hash = swapped ? __builtin_bswap64(item.hash) : item.hash;
+			fwrite(&hash, 8, 1, file);
+			word(item.at), word(item.bytes);
+		}
+	};
+	for (const uint32_t value : { (uint32_t)SHADER_PACK_MAGIC, (uint32_t)SHADER_PACK_VERSION, (uint32_t)places.size(),
+			 (uint32_t)known.size(), (uint32_t)chunks.size(), 0u, 0u, 0u })
+		word(value);
+	table(places);
+	table(known);
+	for (const ShaderChunk &chunk : chunks)
+		word(chunk.at), word(chunk.bytes), word(chunk.offset), word(chunk.packed);
+	fwrite(packed.data(), 1, packed.size(), file);
+	return !fclose(file);
+}
+
+int join(int count, char **paths)
+{
+	std::map<uint64_t, Record> shaders;
+	for (Record &record : read_records(paths[1]))
+		shaders.insert({ record.head.hash, std::move(record) });
+	std::vector<Record> known;
+	std::set<std::pair<uint64_t, std::vector<uint32_t>>> once;
+	for (int i = 2; i < count; i++)
+		for (Record &record : read_records(paths[i])) {
+			if (!record.head.known)
+				shaders.insert({ record.head.hash, std::move(record) });
+			else if (once.insert({ record.head.hash, record.words }).second)
+				known.push_back(std::move(record));
+		}
+	FILE *const kept = fopen(paths[1], "wb");
+	for (const auto &[hash, record] : shaders)
+		write_record(kept, hash, false, record.head.number, record.words);
+	fclose(kept);
+	std::vector<const Record *> order;
+	for (const auto &[hash, record] : shaders)
+		order.push_back(&record);
+	for (const Record &record : known)
+		order.push_back(&record);
+	std::stable_sort(order.begin(), order.end(), [](const Record *a, const Record *b) {
+		return std::pair(a->head.known, a->head.number) < std::pair(b->head.known, b->head.number);
+	});
+	// The file is the 360's; one in this machine's order is read back.
+	for (const bool swapped : { false, true }) {
+		std::vector<ShaderPlace> places[2];
+		std::vector<ShaderChunk> chunks;
+		std::vector<uint8_t> packed, open;
+		uint32_t at = 0;
+		const uint32_t tables = (SHADER_PACK_HEADER_WORDS * 4) + (uint32_t)order.size() * sizeof(ShaderPlace);
+		const auto close = [&] {
+			if (open.empty())
+				return;
+			const std::vector<uint8_t> bytes = lz4_pack(open);
+			chunks.push_back({ at - (uint32_t)open.size(), (uint32_t)open.size(), (uint32_t)packed.size(), (uint32_t)bytes.size() });
+			packed.insert(packed.end(), bytes.begin(), bytes.end());
+			open.clear();
+		};
+		for (const Record *record : order) {
+			const uint32_t bytes = (uint32_t)record->words.size() * 4;
+			if (open.size() + bytes > SHADER_CHUNK_BYTES)
+				close();
+			places[record->head.known].push_back({ record->head.hash, at, bytes });
+			for (const uint32_t word : record->words) {
+				const uint32_t value = swapped ? __builtin_bswap32(word) : word;
+				open.insert(open.end(), (const uint8_t *)&value, (const uint8_t *)&value + 4);
+			}
+			at += bytes;
+		}
+		close();
+		for (ShaderChunk &chunk : chunks)
+			chunk.offset += tables + (uint32_t)(chunks.size() * sizeof(ShaderChunk));
+		for (std::vector<ShaderPlace> &items : places)
+			std::stable_sort(items.begin(), items.end(), [](const ShaderPlace &a, const ShaderPlace &b) { return a.hash < b.hash; });
+		const std::string path = std::string(paths[0]) + (swapped ? "" : ".check");
+		if (!write_pack(path, places[0], places[1], chunks, packed, swapped))
+			return 1;
+		if (!swapped) {
+			if (!shader_pack_open(path.c_str(), [](uint32_t bytes) { return malloc(bytes); }))
+				return fprintf(stderr, "the pack doesn't open\n"), 1;
+			for (const auto &[hash, record] : shaders) {
+				CompiledShader read;
+				if (!shader_pack_find(hash, read) || shader_pack_write(read) != record.words)
+					return fprintf(stderr, "a shader isn't what went into the pack\n"), 1;
+			}
+			// tests/host/shader_pack_test.cpp reads it.
+			if (!getenv("SHADER_PACK_CHECK"))
+				remove(path.c_str());
+		} else {
+			printf("%zu %zu %zu %u\n", shaders.size(), known.size(), packed.size() >> 10, at >> 10);
+		}
+	}
+	return 0;
+}
+
 }
 
 int main(int argc, char **argv)
 {
-	FILE *const list = argc == 6 ? fopen(argv[1], "rb") : nullptr, *const seen = list ? fopen(argv[2], "r") : nullptr;
+	if (argc > 4 && !strcmp(argv[1], "join"))
+		return join(argc - 2, argv + 2);
+	FILE *const list = argc == 7 ? fopen(argv[1], "rb") : nullptr, *const seen = list ? fopen(argv[2], "r") : nullptr;
 	FILE *const output = seen ? fopen(argv[5], "wb") : nullptr;
 	if (!output)
-		return fprintf(stderr, "usage: shader_pack_maker LIST VARIANTS START STEP OUTPUT\n"), 2;
+		return fprintf(stderr, "usage: shader_pack_maker LIST VARIANTS START STEP OUTPUT RECORDS\n"), 2;
 	std::multimap<uint64_t, Variant> variants;
 	unsigned long long hash;
 	int pixel, alpha;
@@ -100,6 +310,9 @@ int main(int argc, char **argv)
 		variants.insert({ hash, { alpha, dimensions, sizes, fixed, interpolators } });
 	const int start = atoi(argv[3]), step = atoi(argv[4]);
 	std::set<uint64_t> done;
+	std::map<uint64_t, std::vector<uint32_t>> earlier;
+	for (Record &record : read_records(argv[6]))
+		earlier[record.head.hash] = std::move(record.words);
 	uint32_t head[3], failed = 0, slow = 0;
 	for (int number = 0; fread(head, 4, 3, list) == 3; number++) {
 		LatteShaderKey plain;
@@ -145,10 +358,12 @@ int main(int argc, char **argv)
 				continue;
 			}
 			const uint64_t spirv = shader_hash(shader.spirv.data(), shader.spirv.size());
-			if (!done.insert(spirv).second)
-				continue;
+			const bool first_time = done.insert(spirv).second;
 			char why[256] = "";
-			std::vector<uint32_t> record = optimised(key, registers.data(), code, shader);
+			std::vector<uint32_t> &record = earlier[spirv];
+			const LatteShader unpacked = shader;
+			if (record.empty())
+				record = optimised(key, registers.data(), code, shader);
 			if (record.empty()) {
 				slow++;
 				record = shader_pack_write(
@@ -156,10 +371,22 @@ int main(int argc, char **argv)
 			}
 			CompiledShader compiled;
 			// One made for each number of bones is done, if not with its branches.
-			failed += (!shader_pack_read(record, compiled) || compiled.failed) && (key.pixel || keys.size() == 1 || !key.fixed.empty());
-			const uint32_t place[3] = { (uint32_t)(spirv >> 32), (uint32_t)spirv, (uint32_t)record.size() };
-			fwrite(place, 4, 3, output);
-			fwrite(record.data(), 4, record.size(), output);
+			const bool good = shader_pack_read(record.data(), record.size(), compiled) && !compiled.failed;
+			KnownShader known = { unpacked, spirv, compiled.packed };
+			if (good && compiled.packed) {
+				LatteShaderKey again = key;
+				again.pack = true;
+				if (!latte_shader_translate(again, registers.data(), code.data(), head[2], known.facts))
+					continue;
+				// They tell the title to make it for a draw's constants instead, and only the first translation finds them.
+				known.facts.branch_constants = unpacked.branch_constants;
+			}
+			write_record(output, shader_known_hash(key, registers.data(), code.data(), head[2], code_hash(code)), true, (uint32_t)number,
+				shader_known_write(key, known));
+			if (!first_time)
+				continue;
+			failed += !good && (key.pixel || keys.size() == 1 || !key.fixed.empty());
+			write_record(output, spirv, false, (uint32_t)number, record);
 		}
 	}
 	fclose(output);

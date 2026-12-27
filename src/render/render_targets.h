@@ -60,7 +60,7 @@ uint32_t targets_made();
 // The memory of their textures.
 uint32_t targets_bytes();
 // Frees those no frame has asked for in a while. Between frames.
-void targets_trim();
+void targets_trim(bool memory_short);
 
 // Has the draws after go to these buffers. False if they can't, which is logged once. `whole` for a draw that writes
 // every pixel of the colours, whose old pictures then aren't brought back.

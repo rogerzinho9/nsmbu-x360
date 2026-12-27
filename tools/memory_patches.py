@@ -104,13 +104,20 @@ HOOKS = {
     0x02982B60: "world_cache_want(c, r3, r4);",
     # An archive just unpacked, about to be flushed from the CPU's cache.
     0x029816A0: "world_cache_unpacked(r3, r4);",
+    # The game's two unpackers (src/yaz0.h): of an archive that comes in pieces, past the header's; and of a whole one.
+    0x029BFF9C: "r3 = (uint32_t)yaz0_unpack((Yaz0 *)(uintptr_t)r30, (const uint8_t *)(uintptr_t)r6, r31); goto L_029C01AC;",
+    0x029BFC20: "r0 = yaz0_unpack_whole((uint8_t *)(uintptr_t)r3, (const uint8_t *)(uintptr_t)r4); goto L_029BFD68;",
+    # A compressed file's reader, with the size of its buffer, 10 MB for most: what is shorter is read whole and unpacked with
+    # all of it still there, 9 MB more than a course coming in after the world map has. By 1 MB the game unpacks as it reads.
+    0x029C027C: "if (!ld32(r25 + 0x54u) && ld32(r25 + 0x50u) > 0x100000u) st32(r25 + 0x50u, 0x100000u);",
     # The six buffers agl's renderer records its commands in, 4 MB each: the title uses 0.3 of all of them.
     0x02A0DAE4: "if (r28 > 0x100000u) r28 = 0x100000u;",
 }
 for call in SPARSE_CALLS:
     HOOKS[call], HOOKS[call + 4] = SPARSE % 1, SPARSE % 0
 HOOK_MARK = "/* tools/memory_patches.py */"
-DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "platform/sound_stream.h", "world_cache.h"))
+DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "platform/sound_stream.h", "world_cache.h",
+                                                                               "yaz0.h"))
 
 
 def add_hooks(text, left):

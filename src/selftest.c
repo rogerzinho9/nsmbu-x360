@@ -122,7 +122,9 @@ static uint32_t check_renderer(void)
 	registers[0xA200] = 1 | 1 << 1 | 4 << 4 | 1 << 7 | 5 << 8 | 2 << 14 | 7 << 20 | 5 << 23;
 	registers[0xA10C] = 0x11 | 0x22 << 8 | 0x33 << 16;
 	registers[0xA10D] = 0x44 | 0x55 << 8 | 0x66 << 16;
-	registers[0xA205] = 1 << 1;
+	registers[0xA205] = 1 << 1 | 1 << 11;
+	set_float(0xA380, -32);
+	set_float(0xA381, -(1 << 20));
 	(void)latte_to_d3d9_states(registers, &states);
 	d3d9_states_depth_stencil(&states, &depth);
 	d3d9_states_raster(&states, &raster);
@@ -131,7 +133,8 @@ static uint32_t check_renderer(void)
 			depth.two_sided && depth.back.compare == XSDK_COMPARE_NOT_EQUAL && depth.back.pass == XSDK_STENCIL_REPLACE &&
 			depth.back.reference == 0x11 && depth.back.read_mask == 0x22 && depth.back.write_mask == 0x33 &&
 			depth.stencil_compare == XSDK_COMPARE_ALWAYS && depth.stencil_fail == XSDK_STENCIL_INVERT &&
-			depth.stencil_reference == 0x44 && raster.cull == XSDK_CULL_FRONT);
+			depth.stencil_reference == 0x44 && raster.cull == XSDK_CULL_FRONT &&
+			raster.depth_bias_slope == -2 && raster.depth_bias == -0.0625f);
 
 	registers[0xA104] = 1 << 3;
 	registers[0xA202] = 0xEE << 16;

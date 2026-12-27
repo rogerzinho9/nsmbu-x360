@@ -139,7 +139,11 @@ static uint32_t now_ms(void)
 }
 
 // What the renderer keeps to draw faster it can let go of, at the end of a frame of its own.
-enum { LOW_KB = 8 << 10, ROOM_KB = 4 << 10, WAIT_MS = 10, WAITS_MOST = 30, REST_MS = 2000, IDLE_LEAST = 256 };
+enum { LOW_KB = 12 << 10, ROOM_KB = 4 << 10, WAIT_MS = 10, WAITS_MOST = 30, REST_MS = 2000, IDLE_LEAST = 256,
+	// Without this much more than is asked for the game ends, so that is waited for far longer than for room to spare.
+	MUST_KB = 512, MUST_WAITS = 500,
+	// Idle pages go back well before memory is short, but not over and over: a course's end leaves 25 to 80 MB of them.
+	EARLY_KB = 64 << 10, EARLY_LEAST = 1024, EARLY_MS = 1000 };
 static volatile uint32_t room_asked;
 // The renderer's thread, which can't wait for itself.
 static volatile uint32_t trimming_thread;
@@ -159,33 +163,63 @@ bool guest_memory_short(void)
 #ifdef X360_TEST_SHORT
 	return true;
 #else
-	if (free_kb() < LOW_KB)
+	static uint32_t early;
+	const uint32_t free = free_kb();
+	if (free < LOW_KB) {
 		reclaim_idle(IDLE_LEAST);
+	} else if (free < EARLY_KB && pages_idle >= EARLY_LEAST && now_ms() - early >= EARLY_MS) {
+		reclaim_idle(EARLY_LEAST);
+		early = now_ms();
+	}
 	return room_asked || free_kb() < LOW_KB;
 #endif
 }
 
+bool guest_memory_make_room(void)
+{
+	const uint32_t before = pages_with_memory;
+	reclaim_idle(1);
+	return pages_with_memory < before;
+}
+
 void guest_memory_trimmed(void) { room_asked = 0; }
+bool guest_memory_asked(void) { return room_asked; }
+
+static void (*volatile give_back_now)(void);
+void guest_memory_on_short(void (*give_back)(void)) { give_back_now = give_back; }
 
 // Has the renderer make room before these pages are given memory. Not under page_lock, which it takes.
 static void ask_room(uint32_t first, uint32_t end)
 {
 	// Asking didn't help a moment ago: when that was.
-	static volatile uint32_t rested_from, resting;
+	static volatile uint32_t rested_from, resting, hopeless;
 	uint32_t wanted = 0;
 	for (uint32_t page = first; page < end && page < PAGE_COUNT; page++)
 		wanted += !(pages[page] & PAGE_HAS_MEMORY);
-	const uint32_t needed_kb = wanted * (KERNEL_PAGE_BYTES >> 10) + ROOM_KB;
+	const uint32_t wanted_kb = wanted * (KERNEL_PAGE_BYTES >> 10), needed_kb = wanted_kb + ROOM_KB, must_kb = wanted_kb + MUST_KB;
 	if (!wanted || free_kb() >= needed_kb)
 		return;
 	reclaim_idle(1);
-	if (free_kb() >= needed_kb || trimming_thread == this_thread() || (resting && now_ms() - rested_from < REST_MS))
+	if (free_kb() >= needed_kb || trimming_thread == this_thread())
 		return;
-	room_asked = 1;
-	for (uint32_t i = 0; i < WAITS_MOST && room_asked; i++)
+	if (give_back_now)
+		give_back_now();
+	uint32_t free = free_kb();
+	if (free >= needed_kb || (resting && now_ms() - rested_from < REST_MS && (free >= must_kb || hopeless)))
+		return;
+	uint32_t waits = 0;
+	for (; free < needed_kb && waits < (free < must_kb ? MUST_WAITS : WAITS_MOST); waits++) {
+		room_asked = 1;
 		xsdk_thread_sleep(WAIT_MS);
+		reclaim_idle(1);
+		free = free_kb();
+	}
 	rested_from = now_ms();
-	resting = free_kb() < needed_kb;
+	resting = free < needed_kb;
+	hopeless = free < must_kb;
+	static uint32_t logged;
+	if (logged++ < 40)
+		xsdk_log_write("memory: waited %u ms for room for %u KB: %u KB free", (unsigned)waits * WAIT_MS, (unsigned)wanted_kb, (unsigned)free);
 }
 
 static bool give_memory(uint32_t first, uint32_t count)

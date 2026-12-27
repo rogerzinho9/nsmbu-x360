@@ -58,6 +58,8 @@ struct ShaderCounts {
 	uint32_t made, compiled, failed;
 };
 ShaderCounts shader_cache_counts();
+// What those made since the last call took, for the log.
+void shader_cache_log_use();
 // The game wrote guest memory there.
 void shader_cache_invalidate(uint32_t address, uint32_t bytes);
 // The vertex shader reading vertices laid out so, or NULL.

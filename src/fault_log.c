@@ -118,6 +118,8 @@ static int32_t handler(uint32_t pointers)
 	// One of this handler's own, or a second thread's, while the first is told of.
 	if (__atomic_exchange_n(&dying, 1, __ATOMIC_ACQUIRE))
 		return CONTINUE_SEARCH;
+	// Nothing writes the lines that wait once the title ends.
+	(void)xsdk_log_set_async(false);
 	log_fault("FAIL, the game ends", record, context);
 	for (uint32_t i = 0; i < 32; i += 8)
 		xsdk_log_write("fault:   r%-2u %08X %08X %08X %08X %08X %08X %08X %08X", (unsigned)i, (unsigned)context->gpr[i],

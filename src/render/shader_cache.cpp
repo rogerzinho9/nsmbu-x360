@@ -6,8 +6,10 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "core/runtime.h"
+#include "debug_panel.h"
 #include "shader_pack.h"
 #include "xsdk/xsc.h"
 
@@ -59,7 +61,10 @@ struct Hashed {
 	uint64_t hash;
 };
 std::unordered_map<uint32_t, Hashed> g_hashes;
-uint32_t g_made, g_failed, g_from_pack, g_compiled;
+uint32_t g_made, g_failed, g_from_pack, g_compiled, g_known;
+// In timebase ticks, since they were last logged.
+uint64_t g_translating, g_finding, g_compiling, g_loading;
+uint32_t g_made_logged;
 
 // The shaders last drawn with, by the registers they came from: comparing those is far less work than putting together
 // the header and the key they are looked up by.
@@ -133,12 +138,10 @@ void log_variant(const LatteShaderKey &key, uint64_t code_hash)
 		dimensions, (unsigned)key.interpolators, sizes, fixed);
 }
 
-// The microcode, once: the game's layouts have shaders that are in none of its files.
+// The microcode, once, and each header it is used with: the game's layouts have shaders that are in none of its files.
 void log_code(const LatteShaderKey &key, const uint32_t *header, const uint8_t *code, uint32_t bytes, uint64_t code_hash)
 {
-	static std::unordered_set<uint64_t> logged;
-	if (!logged.insert(code_hash).second)
-		return;
+	static std::unordered_set<uint64_t> logged, headers;
 	const auto log = [&](const char *what, const uint32_t *words, uint32_t count) {
 		constexpr uint32_t WORDS_PER_LINE = 24;
 		for (uint32_t at = 0; at < count; at += WORDS_PER_LINE) {
@@ -148,8 +151,17 @@ void log_code(const LatteShaderKey &key, const uint32_t *header, const uint8_t *
 			LOG("[x360] shader %s %016llX %d %X %s", what, (unsigned long long)code_hash, key.pixel, (unsigned)at, line);
 		}
 	};
-	log("header", header, HEADER_WORDS);
-	log("code", (const uint32_t *)code, bytes / 4);
+	if (headers.insert(shader_hash(header, HEADER_WORDS, code_hash)).second)
+		log("header", header, HEADER_WORDS);
+	if (code && logged.insert(code_hash).second)
+		log("code", (const uint32_t *)code, bytes / 4);
+}
+
+// A shader the pack has, but not what it was translated to: the header alone, as its microcode is known.
+void log_known(const LatteShaderKey &key, const uint32_t *header, uint64_t code_hash)
+{
+	log_code(key, header, nullptr, 0, code_hash);
+	log_variant(key, code_hash);
 }
 
 // words = {} would keep the memory: hundreds of shaders' SPIR-V took megabytes.
@@ -159,24 +171,49 @@ void release(std::vector<uint32_t> &words) { std::vector<uint32_t>().swap(words)
 std::string make(ShaderProgram &program, LatteShaderKey key, bool whole, const uint32_t *header, const uint8_t *code,
 	uint32_t bytes, uint64_t code_hash)
 {
+	CompiledShader compiled;
+	KnownShader known;
+	char why[XSDK_XSC_MESSAGE_BYTES] = "it couldn't be on the PC";
+	bool found;
+	{
+		const DebugTimer timer(g_finding);
+		found = shader_pack_known(shader_known_hash(key, header, code, bytes, code_hash), key, known);
+	}
 	program.facts = {};
-	if (!latte_shader_translate(key, header, code, bytes, program.facts))
-		return "translating: " + program.facts.error;
+	if (found) {
+		g_known++;
+		program.facts = std::move(known.facts);
+	} else {
+		const DebugTimer timer(g_translating);
+		if (!latte_shader_translate(key, header, code, bytes, program.facts))
+			return "translating: " + program.facts.error;
+	}
 	if (!key.pixel && !whole && key.fixed.empty() && !program.facts.branch_constants.empty()) {
 		program.waits = program.usable = true;
 		release(program.facts.spirv);
 		return {};
 	}
-	CompiledShader compiled;
-	char why[XSDK_XSC_MESSAGE_BYTES] = "it couldn't be on the PC";
-	if (shader_pack_find(shader_hash(program.facts.spirv.data(), program.facts.spirv.size()), compiled)) {
+	const bool translated = !found;
+	{
+		const DebugTimer timer(g_finding);
+		found = shader_pack_find(translated ? shader_hash(program.facts.spirv.data(), program.facts.spirv.size()) : known.spirv, compiled);
+	}
+	if (found) {
 		g_from_pack++;
-		if (compiled.packed && !compiled.failed) {
+		if (translated)
+			log_known(key, header, code_hash);
+		if (translated && compiled.packed && !compiled.failed) {
+			const DebugTimer timer(g_translating);
 			key.pack = true;
 			program.facts = {};
 			latte_shader_translate(key, header, code, bytes, program.facts);
 		}
 	} else {
+		const DebugTimer timer(g_compiling);
+		if (!translated) {
+			key.pack = false;
+			latte_shader_translate(key, header, code, bytes, program.facts);
+		}
 		g_compiled++;
 		log_code(key, header, code, bytes, code_hash);
 		log_variant(key, code_hash);
@@ -187,6 +224,7 @@ std::string make(ShaderProgram &program, LatteShaderKey key, bool whole, const u
 		return std::string("compiling: ") + why;
 	read_result(program, compiled);
 	if (program.pixel) {
+		const DebugTimer timer(g_loading);
 		const NTSTATUS loaded =
 			xsdk_shader_load(&program.shader, program.container.data(), (uint32_t)program.container.size() * 4);
 		if (!NT_SUCCESS(loaded))
@@ -412,6 +450,16 @@ ShaderProgram *shader_cache_vertex(const uint32_t *registers, const uint32_t att
 		memcpy(recent.inputs + VS_OUTPUTS, &registers[SQ_VTX_SEMANTIC_0], looked_at * 4);
 	}
 	return program;
+}
+
+void shader_cache_log_use()
+{
+	constexpr uint64_t TICKS_PER_MS = 50000;
+	const auto ms = [](uint64_t &ticks) { return (unsigned)(std::exchange(ticks, 0) / TICKS_PER_MS); };
+	const uint32_t made = g_made - std::exchange(g_made_logged, g_made);
+	if (made)
+		LOG("[x360] shaders: %u made, %u of them known; translating %u ms, from the pack %u ms, compiling %u ms, loading %u ms", made, std::exchange(g_known, 0),
+			ms(g_translating), ms(g_finding), ms(g_compiling), ms(g_loading));
 }
 
 ShaderCounts shader_cache_counts() { return { g_made, g_compiled, g_failed }; }

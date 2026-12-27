@@ -94,7 +94,7 @@ uint32_t make_argv()
 
 int main(int argc, char **argv)
 {
-	// Each line goes out before the next thing runs, so the last one says where a hang or crash was. It costs time.
+	// Each line goes out before the next thing runs, so the last one says where a hang or crash was.
 	(void)setenv("NSMBU_LOG_SYNC", "1", 0);
 	xsdk_log_write("nsmbu: the game, %u functions", g_recomp_func_count);
 	fault_log_open();
@@ -119,6 +119,10 @@ int main(int argc, char **argv)
 	render::init();
 	guest_memory_log_free("before the game's main thread");
 
+	// From here on a thread of its own writes the log: a line took the stick some 10 ms, and a report has ten of them, which
+	// stopped the picture for a tenth of a second every two.
+	if (!xsdk_log_set_async(true))
+		xsdk_log_write("log: no thread to write it, so each line is waited for");
 	std::thread([module, guest_argv] {
 		threads::run_main(module, 1, guest_argv);
 		LOG("[boot] the game's main thread returned");

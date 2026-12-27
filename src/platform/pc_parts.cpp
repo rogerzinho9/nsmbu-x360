@@ -1,6 +1,7 @@
 // What the runtime asks of its PC parts (settings overlay, window, text entry, crash reports), answered for a console
 // that has none of them. Nothing the game itself calls belongs here.
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -15,6 +16,7 @@
 #include "overlay/overlay.h"
 #include "overlay/settings.h"
 #include "overlay/text_entry.h"
+#include "xsdk/system.h"
 
 namespace build {
 const char *version() { return "x360"; }
@@ -33,7 +35,19 @@ void capture(Cpu *) {}
 namespace hostui {
 // Whoever posts wants another thread than the game's to do it; there is no window thread, so it runs here.
 void post(std::function<void()> fn) { fn(); }
-bool get(const char *, std::string &) { return false; }
+// The one setting there is: the game's language is the console's. The runtime takes English for one the game's disc hasn't,
+// and its Portuguese is Portugal's, the only one Nintendo made.
+bool get(const char *name, std::string &value)
+{
+	if (strcmp(name, "language"))
+		return false;
+	// The Wii U's numbers, as the game asks for them, by XGetLanguage's. The Wii U has no Polish.
+	static const uint8_t languages[] = { 1, 1, 0, 3, 2, 5, 4, 7, 11, 9, 6, 1, 10 };
+	const uint32_t console = xsdk_system_language();
+	value = std::to_string(console < sizeof languages ? languages[console] : 1);
+	LOG("[x360] the console's language is %u, the game's %s", (unsigned)console, value.c_str());
+	return true;
+}
 void set(const char *, const std::string &) {}
 void reload_settings() {}
 bool run_in_background() { return true; }

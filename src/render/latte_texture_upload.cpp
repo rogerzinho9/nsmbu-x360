@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <bit>
 
 #include "dxt5.h"
@@ -81,6 +82,7 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 	status = gpu_pool_attach(texture);
 	if (!NT_SUCCESS(status))
 		return status;
+	constexpr uint32_t ROWS_AT_ONCE = 64;
 	std::vector<uint8_t> rows;
 	for (uint32_t level = 0; level < levels; level++) {
 		uint32_t width = base_width >> level ? base_width >> level : 1;
@@ -90,16 +92,20 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 			height = (height + 3) / 4;
 		}
 		for (uint32_t slice = 0; slice < slices; slice++) {
-			if (!latte_texture_decode(info, first + level, slice, guest_base, rows)) {
-				gpu_pool_free(texture);
-				return STATUS_NOT_SUPPORTED;
+			// A part at a time: a whole one is up to 4 MB more, and a new course asks for it when memory is shortest.
+			const uint32_t part = encoded ? height : ROWS_AT_ONCE;
+			for (uint32_t row = 0; row < height; row += part) {
+				if (!latte_texture_decode(info, first + level, slice, guest_base, rows, row, encoded ? UINT32_MAX : part)) {
+					gpu_pool_free(texture);
+					return STATUS_NOT_SUPPORTED;
+				}
+				if (encoded)
+					rows = dxt5_encode(rows.data(), info.width, info.height);
+				if (format.halved)
+					halve(rows);
+				xsdk_texture_upload_slice_rows(&texture, level, slice, row, std::min(part, height - row), rows.data(),
+					width * (format.halved ? format.block_bytes / 2 : format.block_bytes));
 			}
-			if (encoded)
-				rows = dxt5_encode(rows.data(), info.width, info.height);
-			if (format.halved)
-				halve(rows);
-			xsdk_texture_upload_slice_rows(&texture, level, slice, 0, height, rows.data(),
-				width * (format.halved ? format.block_bytes / 2 : format.block_bytes));
 		}
 	}
 	set_channels(info, format, texture);

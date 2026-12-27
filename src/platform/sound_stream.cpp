@@ -100,8 +100,8 @@ void read_blocks()
 		const uint32_t block = slot.block;
 		const std::string path = g_path;
 		lock.unlock();
-		if (!file)
-			file = fopen(path.c_str(), "rb");
+		if (!file && (file = fopen(path.c_str(), "rb")))
+			setvbuf(file, nullptr, _IONBF, 0);
 		uint8_t *const to = g_cache + index * kBlock;
 		const size_t got = file && fseek(file, (long)(block * kBlock), SEEK_SET) == 0 ? fread(to, 1, kBlock, file) : 0;
 		// The archive's last block is short. A failed read plays as silence.

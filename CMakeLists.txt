@@ -85,6 +85,7 @@ if(NOT ZLIB_SOURCES)
 	message(FATAL_ERROR "no zlib in ${ZLIB_DIR}: run ./build.sh, which fetches it")
 endif()
 add_library(cafe STATIC EXCLUDE_FROM_ALL ${CAFE_SOURCES} ${ZLIB_SOURCES}
+	src/platform/file_reads.cpp
 	src/platform/pc_parts.cpp
 	src/platform/save_x360.cpp
 	src/platform/sound_stream.cpp
@@ -142,6 +143,7 @@ add_executable(nsmbu_game EXCLUDE_FROM_ALL
 	src/fault_repair.c
 	src/guest_memory.c
 	src/world_cache.c
+	src/yaz0.c
 	src/platform/audio_ring.c
 	src/platform/pad_map.c
 	src/platform/posix_missing.c

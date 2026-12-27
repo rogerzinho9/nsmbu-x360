@@ -201,9 +201,12 @@ uint32_t memory_bytes(const RenderSurface &surface)
 bool draw_memory(RenderSurface &surface)
 {
 	constexpr uint32_t RGBA8 = 0x1A, HARDWARE = 0x3F, TILE_MODE_2D_FIRST = 4;
-	if (!surface.from_memory || !surface.pitch || (surface.format & HARDWARE) != RGBA8)
+	if (!surface.from_memory)
 		return false;
-	surface.from_memory = false;
+	if (!surface.pitch || (surface.format & HARDWARE) != RGBA8) {
+		surface.from_memory = false;
+		return false;
+	}
 	LatteTextureInfo info = {};
 	info.address = surface.address;
 	info.width = surface.width;
@@ -220,8 +223,10 @@ bool draw_memory(RenderSurface &surface)
 	const bool loaded = texture_cache_load(info, texture);
 	LOG("[x360] buffer %08X, %ux%u, starts as the game's memory has it: %s", surface.address, surface.width, surface.height,
 		loaded ? "drawn" : "NOT DONE");
+	// Tried again the next time its picture is brought back.
 	if (!loaded)
 		return false;
+	surface.from_memory = false;
 	bind_whole(texture, XSDK_FILTER_LINEAR);
 	draw_quad(g_copy, copy_frag, 0.5f, nullptr);
 	// The frames after draw over it.
@@ -247,14 +252,17 @@ void fill_in(RenderSurface &surface, int slot)
 	} else {
 		write_only(slot);
 		set_depth_writes(false, 0);
-		if (surface.stored && !surface.cleared) {
+		if (surface.cleared)
+			surface.from_memory = false;
+		if (draw_memory(surface)) {
+			// All there is to do.
+		} else if (surface.stored && !surface.cleared) {
 			bind_whole(surface.texture, XSDK_FILTER_POINT);
 			draw_quad(g_copy, copy_frag, 0.5f, nullptr);
-		} else if (surface.cleared || !draw_memory(surface)) {
+		} else {
 			draw_quad(g_fill, fill_frag, 0.5f, surface.clear);
 		}
 	}
-	surface.from_memory = false;
 	surface.dirty = surface.dirty || surface.cleared || !surface.stored;
 	surface.cleared = false;
 }
@@ -374,14 +382,16 @@ bool targets_open(D3D9Device *device)
 
 uint32_t targets_made() { return g_made; }
 
-void targets_trim()
+void targets_trim(bool memory_short)
 {
-	constexpr uint32_t FRAMES_UNUSED = 600, FRAMES_PER_SWEEP = 64;
-	if (g_frame % FRAMES_PER_SWEEP)
+	// A course's take 11 MB more than the map's, which are still there when the map loads the next course.
+	constexpr uint32_t FRAMES_UNUSED = 600, FRAMES_UNUSED_SHORT = 90, FRAMES_PER_SWEEP = 64;
+	if (g_frame % FRAMES_PER_SWEEP && !memory_short)
 		return;
+	const uint32_t unused = memory_short ? FRAMES_UNUSED_SHORT : FRAMES_UNUSED;
 	for (auto &[address, place] : g_surfaces)
-		std::erase_if(place, [](const std::unique_ptr<RenderSurface> &surface) {
-			if (surface->used + FRAMES_UNUSED > g_frame || targets_slot(surface.get()) >= 0)
+		std::erase_if(place, [=](const std::unique_ptr<RenderSurface> &surface) {
+			if (surface->used + unused > g_frame || targets_slot(surface.get()) >= 0)
 				return false;
 			forget_resident(surface.get());
 			gpu_pool_free(surface->texture);

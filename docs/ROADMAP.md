@@ -75,9 +75,19 @@ carregados vem antes de qualquer outro estágio.
       o SPIR-V de cada shader já compilado (7 MB; `vetor = {}` não devolve a memória); e os blocos lidos do arquivo do mapa,
       que ficavam no maior tamanho já visto. Agora também: o que não cabe não é relido a cada quadro, texturas do mapa de
       1024 ou mais usam metade do tamanho, e os 26 shaders que o console compilava na hora entraram no pacote
-- [ ] Conferir no console o mapa com Mario andando. Estava de 3 a 13 fps, com 47 a 275 ms de disco por quadro. Agora o
-      arquivo passa por um cache de até 16 MB, com leitura adiantada noutra thread, e os vértices guardados passam de 24 MB
-      quando há memória livre
+- [x] Mapa com Mario andando, no console (2026-12-26): de 3 a 13 fps para 27 a 45, com o cache de 16 MB do arquivo. Mas os
+      vértices guardados iam a 31 MB, e até 5.592 desenhos em 120 quadros ficavam de fora
+- [ ] Conferir no console: cada instância guardava uma cópia do modelo inteiro, e o que era animado e desenhado 3 vezes no
+      quadro ganhava uma cópia nova a cada quadro. No X360 Mobile a mesma cena foi de 48 MB para 4 ou 5. O que não couber
+      agora é copiado para o quadro em vez de sumir, e uma textura que falhou na primeira leitura é tentada de novo
+- [x] O log parava o jogo uns 100 ms a cada 120 quadros; agora outra thread o grava. No console
+      (2026-12-26) o pior quadro das fases caiu de uns 100 ms para 17 a 20
+- [ ] Conferir no console: na segunda visita ao mapa as cópias de vértices tomavam 30 MB para uns 8 usados, pois uma parte de
+      1 MB só voltava quando nada dela era lido; sem lugar, tudo era copiado a cada quadro (9 a 18 fps). Agora as partes
+      pouco lidas são desocupadas (`give_up_sparse`)
+- [ ] Conferir no console os carregamentos: a newlib lia os arquivos de 1 em 1 KB, e o descompactador do jogo ia byte a byte
+      pela memória. Agora cada leitura vai inteira, a próxima é feita enquanto a anterior é descompactada
+      (`src/platform/file_reads.cpp`), e o descompactador é nativo (`src/yaz0.c`). O log diz o tempo de cada arquivo
 - [x] Conferir no console a fase com a memória nova (2026-12-26: 50 a 60 fps, 19 a 38 MB livres): blocos de 64 KB ou mais só ganham memória no primeiro acesso (na 1-1,
       25 MB nunca são tocados), a fonte do texto fica sem as folhas japonesas (10 MB), as de ícones viram DXT5 (6 MB cada) e
       a tabela de funções é um hash (9 MB). O emulador não falha no primeiro acesso, então essa parte só roda no console

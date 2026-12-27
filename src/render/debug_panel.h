@@ -1,5 +1,5 @@
-// The picture's own measures over it: frames a second, milliseconds, and what the renderer and the memory hold. Pressing
-// both sticks goes from the whole panel to one line, to none, and back.
+// The picture's own measures over it: frames a second, milliseconds, and what the renderer and the memory hold. It isn't
+// shown until both sticks are pressed; pressing them again leaves one line of it, and once more, none.
 #ifndef X360_DEBUG_PANEL_H
 #define X360_DEBUG_PANEL_H
 

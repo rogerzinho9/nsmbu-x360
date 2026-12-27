@@ -51,6 +51,13 @@ int main(int count, char **arguments)
 	fclose(file);
 	bool good = true;
 	uint32_t near = 0;
+	// Another thread is short of memory at any time.
+	std::thread([] {
+		for (;;) {
+			streamed_give_back();
+			std::this_thread::sleep_for(std::chrono::milliseconds(3));
+		}
+	}).detach();
 	for (uint32_t round = 0; round < 60000; round++) {
 		if (round % 8 == 0)
 			streamed_end_frame(round % 20000 == 10000);

@@ -3,17 +3,20 @@
 Camada de Xbox 360 para o [nsmbu-recomp](https://github.com/nsmbu-recomp/nsmbu-recomp): o recompilador e o runtime vêm de lá, e aqui fica só o que é
 do console. O alvo é um 360 com RGH ou JTAG.
 
-**Estado:** num Xbox 360 o jogo passa por título, menus e abertura, a 60 fps no título e entre 28 e 60 na abertura, e já desenhou
-o mapa-múndi. Ali a memória acabou: os modelos passaram a ser relidos do disco a cada quadro, o mapa ficou entre 1 e 6 fps e,
-minutos depois, o jogo caiu. O conserto ainda não foi testado no console. Nenhuma fase foi testada.
+**Estado:** num Xbox 360 o jogo roda título, menus, mapa e fases com som: quase sempre 57 a 60 fps nas fases e 27 a 45 no mapa,
+sem cair em 15 minutos (2026-12-26). O que mudou desde essa medida, a água do mapa, a memória dos vértices e o log em
+segundo plano, só foi visto no X360 Mobile.
+
+O idioma é o do console, se o disco tiver: o europeu tem inglês, francês, alemão, italiano, espanhol, holandês, russo e o
+português de Portugal, o único que a Nintendo fez. Os outros idiomas ficam em inglês.
 
 Este projeto não contém código nem dados do jogo. Use a sua própria cópia. O `nsmbu_game.xex` contém o código
 recompilado dela e o `shaders.bin`, os shaders dela, portanto não os distribua.
 
 ## Painel de depuração
 
-O jogo mostra no canto da tela os quadros por segundo, os milissegundos por quadro e estatísticas do renderer e da memória.
-Apertar os dois analógicos juntos troca entre painel inteiro, só FPS e nada. A cada 5 segundos os mesmos números vão para o
+Começa desligado. Apertar os dois analógicos juntos (LS+RS) mostra no canto da tela os quadros por segundo, os milissegundos
+por quadro e estatísticas do renderer e da memória; apertar de novo deixa só o FPS, e mais uma vez desliga. A cada 5 segundos os mesmos números vão para o
 `default.log`, ao lado do `.xex`.
 
 O tempo do quadro se divide em `render` (CPU montando os comandos), `GPU/tela` (espera pela GPU e pela TV) e `espera o jogo`
@@ -75,6 +78,10 @@ resto é o código-fonte dos shaders, que o jogo carrega e não usa.
 | PC | `tests/host/sound_stream_test.cpp ARQUIVO.bfsar` | os sons lidos do disco são iguais aos do arquivo; compile como diz o começo do teste |
 | PC | `tests/host/guest_memory_test.c` | o que é escrito em páginas que só ganham memória ao ser tocadas não se perde |
 | PC | `tests/host/streamed_data_test.cpp ARQUIVO` | o que o cache do mapa devolve é o que está no arquivo; ARQUIVO é criado pelo teste |
+| PC | `tests/host/vertex_stream_test.cpp` | os vértices guardados continuam lá até a GPU os ler, sem encher a memória |
+| PC | `tests/host/file_reads_test.cpp PASTA` | o que foi lido adiantado é o que está no arquivo; os arquivos são criados em PASTA |
+| PC | `tests/host/yaz0_test.c` | o descompactador nativo faz o mesmo que o do jogo, onde quer que o arquivo seja cortado |
+| PC | `tests/host/shader_pack_test.cpp LISTA PACOTE` | o pacote de shaders dá o mesmo que traduzir cada um na hora; compile como diz o começo do teste |
 | PC | `tests/host/dxt5_test.cpp` | o erro da compressão das fontes é pequeno |
 | PC | `tools/check_upstream.sh` | quais arquivos do runtime já compilam para o 360 |
 | Console | copie `build/nsmbu.xex` e abra pelo Aurora | endereços de memória, CPU e vídeo |
@@ -108,6 +115,7 @@ tools/memory_patches.py       reduz as reservas de memória do jogo; o decompile
 tools/tail_branches.py        ajusta os saltos do .xex para o Xenia; a compilação já o chama
 tools/make_shader_pack.py     otimiza os shaders
 tools/shrink_assets.py        reduz os arquivos do jogo e separa os dados do mapa
+tools/msbt.py                 lê e grava os textos do jogo (.msbt)
 tools/stage.py                copia o runtime para build/stage e troca o que é de PC
 tools/                        análise do executável e testes que rodam no PC
 docs/ARQUITETURA.md           decisões técnicas e riscos

@@ -19,5 +19,7 @@ uint32_t gpu_upload_most();
 // Frames ended so far; what a draw read FRAMES ago, the GPU is done with.
 enum { GPU_UPLOAD_FRAMES = 3 };
 uint64_t gpu_upload_frame();
+// What was taken stays as it was written while this is the same.
+uint64_t gpu_upload_round();
 
 #endif

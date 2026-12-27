@@ -61,6 +61,12 @@ bool guest_memory_give(uint32_t address, uint32_t bytes);
 // Memory is short, or a thread of the game waits for some: the renderer frees what it can make again, then says so.
 bool guest_memory_short(void);
 void guest_memory_trimmed(void);
+// Whether a thread waits for the renderer to make room, which it then does even between frames.
+bool guest_memory_asked(void);
+// What a thread short of memory has given back at once, whatever the renderer is doing. Not called on the renderer's own.
+void guest_memory_on_short(void (*give_back)(void));
+// At once, for memory that couldn't be had: takes back what no block uses. False if there was none.
+bool guest_memory_make_room(void);
 typedef struct {
 	// MEM2 in use, the most it had, and the title's free memory.
 	uint32_t used_kb, most_kb, free_mb;

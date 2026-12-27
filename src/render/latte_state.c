@@ -14,6 +14,8 @@ enum {
 	CB_COLOR_CONTROL = 0xA202,
 	PA_CL_CLIP_CNTL = 0xA204,
 	PA_SU_SC_MODE_CNTL = 0xA205,
+	PA_SU_POLY_OFFSET_FRONT_SCALE = 0xA380,
+	PA_SU_POLY_OFFSET_FRONT_OFFSET = 0xA381,
 	COLOR_TARGETS = 8,
 	ROP_COPY = 0xCC,
 };
@@ -120,6 +122,26 @@ static void set_depth_stencil(const uint32_t *registers, uint32_t *v, bool front
 	v[D3D9_RS_EXT_CCW_STENCILWRITEMASK] = field(counter->reference_masks, 16, 8);
 }
 
+static uint32_t scaled_bits(uint32_t float_bits, float scale)
+{
+	float value;
+	memcpy(&value, &float_bits, sizeof value);
+	value *= scale;
+	memcpy(&float_bits, &value, sizeof value);
+	return float_bits;
+}
+
+// What lies on another surface is drawn a little nearer than it: the world map's foam on its water. Direct3D 9 has one
+// offset for both faces; the game sets both the same.
+static void set_depth_bias(const uint32_t *registers, uint32_t *v)
+{
+	// The slope is per sixteenth of a pixel. The constant is in the least steps of a depth: of 24 bits, or of a float
+	// between a half and 1, where most of a scene is, which is the same.
+	static const float slope = 1.0f / 16, step = 1.0f / (1 << 24);
+	v[D3D9_RS_SLOPESCALEDEPTHBIAS] = scaled_bits(registers[PA_SU_POLY_OFFSET_FRONT_SCALE], slope);
+	v[D3D9_RS_DEPTHBIAS] = scaled_bits(registers[PA_SU_POLY_OFFSET_FRONT_OFFSET], step);
+}
+
 uint32_t latte_to_d3d9_states(const uint32_t *registers, D3D9RenderStates *states)
 {
 	uint32_t needs = 0;
@@ -134,6 +156,8 @@ uint32_t latte_to_d3d9_states(const uint32_t *registers, D3D9RenderStates *state
 	v[D3D9_RS_CULLMODE] = cull_front == cull_back ? D3D9_CULL_NONE
 		: cull_front == front_clockwise ? D3D9_CULL_CW
 										: D3D9_CULL_CCW;
+	if (field(mode, 11, 1))
+		set_depth_bias(registers, v);
 	set_depth_stencil(registers, v, front_clockwise);
 	set_blend(registers, v, &needs);
 	const uint32_t alpha_test = registers[SX_ALPHA_TEST_CONTROL];

@@ -22,7 +22,7 @@ struct Block {
 
 Block g_blocks[GPU_UPLOAD_FRAMES];
 uint32_t g_used, g_kicks, g_most;
-uint64_t g_frame;
+uint64_t g_frame, g_round = 1;
 
 void wait(uint32_t fence)
 {
@@ -61,6 +61,7 @@ GpuUpload gpu_upload_take(uint32_t bytes)
 	if (g_used + size > BLOCK_BYTES) {
 		wait(xsdk_gpu_fence());
 		g_used = 0;
+		g_round++;
 	}
 	const GpuUpload taken = { block.words + g_used / 4, block.address + g_used };
 	g_used += size;
@@ -77,8 +78,11 @@ void gpu_upload_end_frame()
 	if (next.fenced)
 		wait(next.fence);
 	g_used = 0;
+	g_round++;
 }
 
 uint32_t gpu_upload_most() { return g_most; }
 
 uint64_t gpu_upload_frame() { return g_frame; }
+
+uint64_t gpu_upload_round() { return g_round; }

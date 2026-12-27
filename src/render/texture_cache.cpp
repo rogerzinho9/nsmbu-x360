@@ -40,7 +40,7 @@ struct Cached {
 	uint32_t writes;
 	// taken: the guest's copy is gone, so this one can't be made again.
 	bool made, taken;
-	// There was no memory for it: when to try again; 0 if that isn't why.
+	// It couldn't be made for now, as there was no memory or its file didn't answer: when to try again; 0 if it never can.
 	uint64_t retry;
 };
 
@@ -242,6 +242,8 @@ bool make(const LatteTextureInfo &info, Cached &cached)
 {
 	const uint8_t *guest = (const uint8_t *)mem::ptr(0);
 	uint32_t first = 0;
+	// From the start, as running out of memory on the way may leave by an exception.
+	cached.retry = gpu_upload_frame() + FRAMES_TO_RETRY;
 	if (streamed(info.address)) {
 		// Its smaller levels come right after the first in the file. A level is made of whole tiles of 32 rows, and all the
 		// smaller ones take no more than the first.
@@ -255,13 +257,14 @@ bool make(const LatteTextureInfo &info, Cached &cached)
 			return false;
 		guest = (const uint8_t *)(uintptr_t)(read - from);
 	}
-	cached.retry = 0;
 	NTSTATUS status = latte_texture_create(info, guest, cached.texture, first);
 	if (status == STATUS_NO_MEMORY) {
 		free_unused(GPU_UPLOAD_FRAMES + 1);
 		status = latte_texture_create(info, guest, cached.texture, first);
 	}
 	streamed_done();
+	if (status != STATUS_NO_MEMORY)
+		cached.retry = 0;
 	if (NT_SUCCESS(status)) {
 		constexpr uint32_t LARGE_BYTES = 4 << 20;
 		if (cached.texture.size_bytes >= LARGE_BYTES)
@@ -269,8 +272,6 @@ bool make(const LatteTextureInfo &info, Cached &cached)
 				info.width, info.height, info.slices, info.format, info.levels);
 		return true;
 	}
-	if (status == STATUS_NO_MEMORY)
-		cached.retry = gpu_upload_frame() + FRAMES_TO_RETRY;
 	static uint32_t logged;
 	if (logged++ < 30)
 		LOG("[x360] texture %08X can't be made (0x%08X): %ux%ux%u, format %X, dimension %u, tiling %u", info.address,
@@ -398,6 +399,23 @@ void texture_cache_trim(bool memory_short)
 		return;
 	swept = frame;
 	free_unused(memory_short ? FRAMES_UNUSED_SHORT : FRAMES_UNUSED);
+}
+
+void texture_cache_empty()
+{
+	for (std::pair<XsdkTexture, uint64_t> &item : g_retired)
+		gpu_pool_free(item.first);
+	g_retired.clear();
+	for (auto it = g_textures.begin(); it != g_textures.end();) {
+		Cached &cached = it->second;
+		if (!cached.made || cached.taken || cached.used == gpu_upload_frame()) {
+			++it;
+			continue;
+		}
+		gpu_pool_free(cached.texture);
+		it = g_textures.erase(it);
+		g_changes++;
+	}
 }
 
 void texture_cache_invalidate(uint32_t address, uint32_t bytes)

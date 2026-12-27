@@ -151,7 +151,7 @@ static void swap_units(std::vector<uint8_t> &rows, uint32_t unit_bytes)
 }
 
 bool latte_texture_decode(const LatteTextureInfo &info, uint32_t level, uint32_t slice, const uint8_t *guest_base,
-	std::vector<uint8_t> &rows)
+	std::vector<uint8_t> &rows, uint32_t first, uint32_t count)
 {
 	LatteTextureFormat format;
 	uint32_t address = level_address(info, level);
@@ -168,14 +168,16 @@ bool latte_texture_decode(const LatteTextureInfo &info, uint32_t level, uint32_t
 		height = (height + 3) / 4;
 	}
 
-	rows.resize((size_t)width * height * format.block_bytes);
+	first = std::min(first, height);
+	const uint32_t end = first + std::min(count, height - first);
+	rows.resize((size_t)width * (end - first) * format.block_bytes);
 	uint8_t *output = rows.data();
 	// The smaller levels have a swizzle of their own, in their address, while they're macro-tiled.
 	Elements elements(surface, info.slices, pitch, slice, format.block_bytes * 8,
 		level ? info.mip_address & SWIZZLE_BITS : info.swizzle);
 	if (level == 1 && elements.macro)
 		address &= ~SWIZZLE_BITS;
-	for (uint32_t y = 0; y < height; y++)
+	for (uint32_t y = first; y < end; y++)
 		for (uint32_t x = 0; x < width; x++, output += format.block_bytes)
 			memcpy(output, guest_base + address + elements.offset(x, y), format.block_bytes);
 	swap_units(rows, format.unit_bytes);

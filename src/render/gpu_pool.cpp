@@ -4,6 +4,7 @@
 #include <bit>
 #include <vector>
 
+#include "guest_memory.h"
 #include "xsdk/gpu.h"
 
 namespace {
@@ -31,6 +32,12 @@ uint32_t find_run(uint32_t taken, uint32_t count)
 	return BLOCKS;
 }
 
+volatile uint32_t *allocate(uint32_t bytes)
+{
+	volatile uint32_t *const words = xsdk_gpu_alloc(bytes);
+	return words || !guest_memory_make_room() ? words : xsdk_gpu_alloc(bytes);
+}
+
 volatile uint32_t *take(uint32_t bytes)
 {
 	const uint32_t count = blocks(bytes), run = (1u << count) - 1;
@@ -41,7 +48,7 @@ volatile uint32_t *take(uint32_t bytes)
 		page.taken |= run << first;
 		return page.words + first * BLOCK_BYTES / 4;
 	}
-	volatile uint32_t *const words = xsdk_gpu_alloc(PAGE_BYTES);
+	volatile uint32_t *const words = allocate(PAGE_BYTES);
 	if (words)
 		g_pages.push_back({ words, run });
 	return words;
@@ -52,7 +59,7 @@ volatile uint32_t *take(uint32_t bytes)
 NTSTATUS gpu_pool_attach(XsdkTexture &texture)
 {
 	volatile uint32_t *const texels =
-		texture.size_bytes <= LARGEST_BYTES ? take(texture.size_bytes) : xsdk_gpu_alloc(texture.size_bytes);
+		texture.size_bytes <= LARGEST_BYTES ? take(texture.size_bytes) : allocate(texture.size_bytes);
 	if (!texels)
 		return STATUS_NO_MEMORY;
 	xsdk_texture_attach(&texture, texels);
