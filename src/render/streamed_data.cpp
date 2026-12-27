@@ -218,7 +218,10 @@ bool next_block(uint32_t &number, Block *&to, bool &urgent)
 bool first_file(const char *mode, std::bitset<FILE_BLOCKS_MOST> &first)
 {
 	uint32_t words[1 + FILE_BLOCKS_MOST / 32] = { g_file_blocks };
-	FILE *const file = fopen((std::string(streamed_host_file()) + ".first").c_str(), mode);
+	FILE *file = fopen((std::string(streamed_host_file()) + ".first").c_str(), mode);
+	// X360 Mobile doesn't let the game write beside its files.
+	if (!file)
+		file = fopen("cache:\\worlds.gpu.first", mode);
 	if (!file)
 		return false;
 	bool good;
