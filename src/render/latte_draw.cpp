@@ -9,6 +9,7 @@
 #include "core/runtime.h"
 #include "x360_prefetch.h"
 #include "gpu_upload.h"
+#include "guest_memory.h"
 #include "latte_state.h"
 #include "latte_texture.h"
 #include "render_targets.h"
@@ -802,9 +803,17 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 		states.values[d3d9_color_write_state(i)] = mask >> i * 4 & 0xF;
 	if (!targets_have_depth())
 		states.values[D3D9_RS_ZENABLE] = states.values[D3D9_RS_ZWRITEENABLE] = states.values[D3D9_RS_STENCILENABLE] = 0;
-	d3d9_set_render_states(device, &states);
 	LatteViewport viewport;
 	latte_viewport(registers, &viewport);
+	// X360 Mobile goes on to another pass where depth starts or stops being tested, and that one may take the picture before
+	// the last draws are in it: buttons and texts went missing for a frame. So what isn't tested gets a test that it passes.
+	if (!guest_memory_is_on_demand() && targets_have_depth() && !(registers[DB_DEPTH_CONTROL] & 3)) {
+		states.values[D3D9_RS_ZENABLE] = 1;
+		states.values[D3D9_RS_ZWRITEENABLE] = 0;
+		states.values[D3D9_RS_ZFUNC] = D3D9_CMP_LESSEQUAL;
+		viewport.min_depth = viewport.max_depth = 0;
+	}
+	d3d9_set_render_states(device, &states);
 	const uint32_t wide_as = targets_width(), high_as = targets_height();
 	const uint32_t drawn_width = targets_drawn_width(), drawn_height = targets_drawn_height();
 	const float across = (float)drawn_width / (float)wide_as, down = (float)drawn_height / (float)high_as;
