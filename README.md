@@ -39,6 +39,15 @@ Como no port de New Super Mario Bros. Wii para o Xbox 360:
 | Start | pausar | menu |
 | Back | | no mapa, a visão de cima |
 
+Só o controle do 360 é usado: o jogo não pergunta mais se é com Wii Remote ou GamePad, nem espera pelo aviso sobre eles na
+abertura. Os ícones do controle dentro do jogo ficam nos arquivos do jogo, que não vêm neste repositório.
+
+## Agradecimentos
+
+Ao [port de New Super Mario Bros. Wii para o Xbox 360](https://github.com/Matherzinho/NSMBW---Xbox-360-Port), de
+Matherzinho (GPL-3.0). Ele foi a referência para tirar deste jogo o que era do Wii U, a escolha de controle, os avisos e os
+ícones do Wii Remote e do GamePad, e para pôr no lugar os botões e os desenhos do controle do 360.
+
 ## Painel de depuração
 
 Começa desligado. Apertar os dois analógicos juntos (LS+RS) mostra no canto da tela os quadros por segundo, os milissegundos
