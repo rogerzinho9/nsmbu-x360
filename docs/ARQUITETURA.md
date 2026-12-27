@@ -133,8 +133,8 @@ vezes. Quem desenharia a partir dele também sai (`draws_blur`): no deserto, o a
 fases com lava, a mesma memória guarda depois o relevo dos objetos, e o do quadro anterior passava pelo desfoque: o fundo saía
 todo azul. Por isso, `targets_forget` esvazia essa imagem onde o desfoque seria feito.
 
-**Na fase, o jogo não espera a GPU acabar.** `GX2DrawDone` volta logo quando só falta mostrar o quadro, e a espera passa para o
-quadro seguinte. Assim a CPU do jogo e a da GPU trabalham juntas. No mapa e nos menus continua como no Wii U.
+**Na fase e no mapa, o jogo não espera a GPU acabar.** `GX2DrawDone` volta logo quando só falta mostrar o quadro, e a espera passa para o
+quadro seguinte. Assim a CPU do jogo e a da GPU trabalham juntas. Nos menus continua como no Wii U.
 
 **Ler e descompactar ao mesmo tempo.** Um arquivo Yaz0 grande volta para o jogo depois dos primeiros 64 KB; o resto é lido por
 outra thread enquanto `yaz0.c` descompacta, e ele espera quando alcança a leitura (`file_reads_ready`).

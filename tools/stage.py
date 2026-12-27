@@ -387,13 +387,15 @@ EDITS["src/hooks/cs_probe.cpp"] = [
      "namespace gx2 { void finish_last_frame(); }\nextern \"C\" void hook_02994164(Cpu* c) {\n    gx2::finish_last_frame();\n"),
     (r"    interp::begin_course_setup\(\);\n", "    gx2::finish_last_frame();\n    interp::begin_course_setup();\n"),
     (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "input_steps.h"\n#include "map_textures.h"\n')]
-# For GX2DrawDone, on the game's own thread: a course, with no other scene to come and no wipe over it.
+# For GX2DrawDone, on the game's own thread: a course or the map, with no other scene to come and no wipe
+# over it.
 EDITS["src/mods/sdk/nsmbu.cpp"] = [
     (r"bool scene_transition\(uint32_t creator, uint32_t fader, std::string& err\) \{\n",
      '''bool course_goes_on() {
     std::string err;
     uint32_t now = 0;
-    return t_guest_cpu && scene_now_creator(now, err) && now == kCreatorCourseTask && scene_change_open(err);
+    return t_guest_cpu && scene_now_creator(now, err) && (now == kCreatorCourseTask || now == kCreatorCourseSelect) &&
+        scene_change_open(err);
 }
 
 bool scene_transition(uint32_t creator, uint32_t fader, std::string& err) {
