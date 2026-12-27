@@ -7,6 +7,14 @@ do console. O alvo é um 360 com RGH ou JTAG.
 sem cair em 15 minutos (2026-12-26). O que mudou desde essa medida, a água do mapa, a memória dos vértices e o log em
 segundo plano, só foi visto no X360 Mobile.
 
+| | |
+|---|---|
+| ![Tela de título](docs/capturas/titulo.jpg) | ![Primeira fase](docs/capturas/fase.jpg) |
+| ![Mapa do primeiro mundo](docs/capturas/mapa.jpg) | ![Navios do Bowser no castelo da Peach](docs/capturas/castelo.jpg) |
+| ![Boom Boom na torre](docs/capturas/torre.jpg) | ![Castelo do primeiro mundo, com o deserto ao fundo](docs/capturas/mundos.jpg) |
+
+Capturas feitas no X360 Mobile. Os textos em português do Brasil são uma tradução à parte, que não vem neste repositório.
+
 O idioma é o do console, se o disco tiver: o europeu tem inglês, francês, alemão, italiano, espanhol, holandês, russo e o
 português de Portugal, o único que a Nintendo fez. Os outros idiomas ficam em inglês.
 
