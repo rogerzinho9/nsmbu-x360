@@ -2,15 +2,18 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "core/runtime.h"
+#include "debug_panel.h"
 #include "gpu_pool.h"
 #include "gpu_upload.h"
 #include "guest_memory.h"
 #include "latte_shader.h"
 #include "latte_texture.h"
+#include "map_textures.h"
 #include "render_targets.h"
 #include "streamed_data.h"
 #include "xsdk/gpu.h"
@@ -29,6 +32,11 @@ constexpr uint32_t FRAMES_TO_RETRY = 30;
 constexpr uint32_t TILE_ROWS = 32, BLOCK_SIDE = 4, STREAMED_ALIGNMENT = 0x2000;
 // A world map's texture this large is made half the size: the picture is 1024 wide, and it is read from a slow disk.
 constexpr uint32_t STREAMED_LARGE = 1024, GUEST_SWIZZLE_BITS = 0x700;
+// In frames: how long after its last texture was drawn the map is taken to be gone. Till then what it drew once stays, unless
+// memory is short.
+constexpr uint32_t MAP_GONE_FRAMES = 300;
+// Free memory that is left alone when the map's textures are made ahead: the castle's 9 MB, and then all the others.
+constexpr uint32_t CASTLE_SPARE_MB = 28, OTHERS_SPARE_MB = 44;
 constexpr uint32_t STAND_IN_SIZE = 4, SOLIDS_MOST = 64;
 
 struct Cached {
@@ -38,6 +46,8 @@ struct Cached {
 	uint32_t frames;
 	// How many of the game's writes were looked at for this one.
 	uint32_t writes;
+	// Made before anything drew it, and not drawn yet.
+	bool ahead;
 	// taken: the guest's copy is gone, so this one can't be made again.
 	bool made, taken;
 	// It couldn't be made for now, as there was no memory or its file didn't answer: when to try again; 0 if it never can.
@@ -52,6 +62,11 @@ struct InfoHash {
 };
 
 std::unordered_map<LatteTextureInfo, Cached, InfoHash> g_textures;
+// The last frame that drew a texture of the map's.
+uint64_t g_map_drawn;
+uint32_t g_made, g_ahead_made, g_ahead_drawn;
+
+bool map_there() { return g_map_drawn && g_map_drawn + MAP_GONE_FRAMES > gpu_upload_frame(); }
 
 // What registers named lately, so that the draws after needn't look it up. It stays while nothing was made, replaced or
 // freed (`changes`) and, unless the texture can't change any more (`fixed`), for the frame.
@@ -164,11 +179,14 @@ void free_retired()
 // Frees what no draw has read for this many frames, but not what the game may still draw and can't be made again.
 void free_unused(uint64_t frames)
 {
+	const bool keep_map = frames >= FRAMES_UNUSED && map_there();
 	for (auto it = g_textures.begin(); it != g_textures.end();) {
 		const Cached &cached = it->second;
+		const bool of_map = streamed(cached.address);
+		const uint64_t limit = of_map && !keep_map ? std::min<uint64_t>(frames, MAP_GONE_FRAMES) : frames;
 		const bool gone = cached.taken && !guest_memory_taken(it->first.address, cached.bytes);
-		if (cached.made && (gone || !cached.taken) &&
-			cached.used + (gone ? GPU_UPLOAD_FRAMES + 1 : frames) <= gpu_upload_frame()) {
+		if (cached.made && (gone || !cached.taken) && !(keep_map && of_map) &&
+			cached.used + (gone ? GPU_UPLOAD_FRAMES + 1 : limit) <= gpu_upload_frame()) {
 			gpu_pool_free(it->second.texture);
 			it = g_textures.erase(it);
 			g_changes++;
@@ -238,24 +256,40 @@ bool solid(const float value[4], XsdkTexture &texture)
 	return true;
 }
 
+// What of the file one of the map's textures is made from.
+struct FilePart {
+	uint32_t first, address, bytes;
+};
+FilePart file_part(const LatteTextureInfo &info)
+{
+	// Its smaller levels come right after the first in the file. A level is made of whole tiles of 32 rows, and all the
+	// smaller ones take no more than the first.
+	LatteTextureInfo whole = info;
+	whole.height = (info.height + TILE_ROWS * BLOCK_SIDE - 1) & ~(TILE_ROWS * BLOCK_SIDE - 1);
+	const uint32_t first = info.dimension == LATTE_DIMENSION_2D && info.levels > 1 && streamed(info.mip_address) &&
+		std::max(info.width, info.height) >= STREAMED_LARGE;
+	return { first, first ? info.mip_address & ~GUEST_SWIZZLE_BITS : info.address,
+		base_bytes(whole) * (first ? 1 : 2) + STREAMED_ALIGNMENT };
+}
+
 bool make(const LatteTextureInfo &info, Cached &cached)
 {
+	g_made++;
 	const uint8_t *guest = (const uint8_t *)mem::ptr(0);
 	uint32_t first = 0;
 	// From the start, as running out of memory on the way may leave by an exception.
 	cached.retry = gpu_upload_frame() + FRAMES_TO_RETRY;
 	if (streamed(info.address)) {
-		// Its smaller levels come right after the first in the file. A level is made of whole tiles of 32 rows, and all the
-		// smaller ones take no more than the first.
-		LatteTextureInfo whole = info;
-		whole.height = (info.height + TILE_ROWS * BLOCK_SIDE - 1) & ~(TILE_ROWS * BLOCK_SIDE - 1);
-		first = info.dimension == LATTE_DIMENSION_2D && info.levels > 1 && streamed(info.mip_address) &&
-			std::max(info.width, info.height) >= STREAMED_LARGE;
-		const uint32_t from = first ? info.mip_address & ~GUEST_SWIZZLE_BITS : info.address;
-		const uint32_t read = streamed_read(STREAMED_TEXTURE, from, base_bytes(whole) * (first ? 1 : 2) + STREAMED_ALIGNMENT);
+		const FilePart part = file_part(info);
+		first = part.first;
+		uint32_t read;
+		{
+			const DebugTimer timer(g_debug_reads);
+			read = streamed_read(STREAMED_TEXTURE, part.address, part.bytes);
+		}
 		if (!read)
 			return false;
-		guest = (const uint8_t *)(uintptr_t)(read - from);
+		guest = (const uint8_t *)(uintptr_t)(read - part.address);
 	}
 	NTSTATUS status = latte_texture_create(info, guest, cached.texture, first);
 	if (status == STATUS_NO_MEMORY) {
@@ -288,6 +322,8 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 	if (known.changes == changes() && known.dimension == dimension && !memcmp(known.words, words, sizeof known.words) &&
 		(known.fixed || (known.frame == frame && !written(*known.cached)))) {
 		known.cached->used = frame;
+		if (streamed(known.cached->address))
+			g_map_drawn = frame;
 		return known.texture;
 	}
 	LatteTextureInfo info;
@@ -360,6 +396,10 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 	}
 	const auto [found, fresh] = g_textures.try_emplace(info);
 	Cached &cached = found->second;
+	if (streamed(info.address))
+		g_map_drawn = frame;
+	g_ahead_drawn += !fresh && cached.ahead;
+	cached.ahead = false;
 	if (fresh) {
 		cached = {};
 		cached.address = info.address;
@@ -386,6 +426,101 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 		take_source(info, cached);
 	cached.used = gpu_upload_frame();
 	return result(cached);
+}
+
+namespace {
+
+struct MapTexture {
+	uint32_t place;
+	bool castle;
+};
+std::mutex g_map_mutex;
+// The castle's first.
+std::vector<MapTexture> g_map_textures;
+size_t g_map_next;
+
+// The registers the game names a texture of a .bfres's with, as GX2SetPixelTexture makes them; false until it has them.
+bool map_texture_info(uint32_t place, LatteTextureInfo &info)
+{
+	enum : uint32_t { FTEX = 0x46544558, IMAGE = 0x28, LEVELS = 0x30, TILE_MODE = 0x34, SWIZZLE = 0x38, REGISTERS = 0x8C, BYTES = 0xC0 };
+	if (!guest_memory_has(place, BYTES) || ld32(place) != FTEX || !ld32(place + REGISTERS))
+		return false;
+	uint32_t image = ld32(place + IMAGE), levels = ld32(place + LEVELS);
+	if (!levels)
+		levels = image;
+	const uint32_t swizzle = ld32(place + SWIZZLE), tiled_levels = swizzle >> 16 & 0xFF;
+	constexpr uint32_t MACRO_TILED_FIRST = 4;
+	if (ld32(place + TILE_MODE) >= MACRO_TILED_FIRST) {
+		image ^= tiled_levels > 0 ? swizzle & 0xFFFF : 0;
+		levels ^= tiled_levels > 1 ? swizzle & 0xFFFF : 0;
+	}
+	const uint32_t words[7] = { ld32(place + REGISTERS), ld32(place + REGISTERS + 4), image >> 8, levels >> 8,
+		ld32(place + REGISTERS + 8), ld32(place + REGISTERS + 12), ld32(place + REGISTERS + 16) };
+	// Only compressed ones have one entry for every order of their channels.
+	if (!latte_texture_info(words, info) || !streamed(info.address) || !compressed(info))
+		return false;
+	for (uint32_t i = 0; i < 4; i++)
+		info.selects[i] = i;
+	return true;
+}
+
+}
+
+void map_texture_found(uint32_t texture, bool first)
+{
+	const std::lock_guard<std::mutex> lock(g_map_mutex);
+	std::erase_if(g_map_textures, [&](const MapTexture &item) { return item.place == texture; });
+	const auto end = std::find_if(g_map_textures.begin(), g_map_textures.end(), [](const MapTexture &item) { return !item.castle; });
+	g_map_textures.insert(first ? end : g_map_textures.end(), { texture, first });
+	g_map_next = 0;
+}
+
+void map_textures_step()
+{
+	static uint32_t made_before, free_mb;
+	static uint64_t looked;
+	const uint64_t frame = gpu_upload_frame();
+	const bool busy = g_made != made_before;
+	made_before = g_made;
+	const std::lock_guard<std::mutex> lock(g_map_mutex);
+	if (!map_there()) {
+		g_map_next = 0;
+		return;
+	}
+	// A frame that made some of its own had enough to do.
+	if (busy || g_map_next >= g_map_textures.size())
+		return;
+	constexpr uint32_t FRAMES_PER_LOOK = 8;
+	if (looked + FRAMES_PER_LOOK <= frame || looked > frame) {
+		looked = frame;
+		free_mb = guest_memory_free_mb();
+	}
+	// Those that are there already take no time.
+	while (g_map_next < g_map_textures.size()) {
+		const MapTexture item = g_map_textures[g_map_next];
+		LatteTextureInfo info;
+		if (!map_texture_info(item.place, info) || g_textures.contains(info)) {
+			g_map_next++;
+			continue;
+		}
+		if (free_mb < (item.castle ? CASTLE_SPARE_MB : OTHERS_SPARE_MB))
+			return;
+		const FilePart part = file_part(info);
+		if (!streamed_ready(part.address, part.bytes))
+			return;
+		g_map_next++;
+		Cached cached = {};
+		cached.address = info.address;
+		cached.bytes = base_bytes(info);
+		cached.used = frame;
+		cached.made = cached.ahead = make(info, cached);
+		if (cached.made) {
+			g_ahead_made++;
+			g_textures.emplace(info, cached);
+		}
+		made_before = g_made;
+		return;
+	}
 }
 
 void texture_cache_make_room() { free_unused(GPU_UPLOAD_FRAMES + 1); }
@@ -487,5 +622,9 @@ void texture_cache_log_use()
 	LOG("[x360] textures: %u KB for the GPU; the game's own copies: %u let go (%u KB), %u not compressed (%u KB), %u small (%u KB), "
 		"%u drawn too little (%u KB)", gpu >> 10, counts[0], kinds[0] >> 10, counts[1], kinds[1] >> 10, counts[2], kinds[2] >> 10,
 		counts[3], kinds[3] >> 10);
+	if (g_ahead_made || g_ahead_drawn)
+		LOG("[x360] map textures: %u made ahead, %u of those made ahead drawn; %u of %u looked at", g_ahead_made, g_ahead_drawn,
+			(unsigned)g_map_next, (unsigned)g_map_textures.size());
+	g_ahead_made = g_ahead_drawn = 0;
 	LOG("[x360] small textures share %u KB, of which they have %u KB", gpu_pool_bytes() >> 10, gpu_pool_used() >> 10);
 }

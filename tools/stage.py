@@ -23,6 +23,7 @@ REPLACED = {
     "src/core/write_watch.cpp": "src/platform/write_watch_x360.cpp",
     "src/audio/audio_out.cpp": "src/platform/audio_x360.cpp",
     "src/platform/input_sdl.cpp": "src/platform/input_x360.cpp",
+    "src/hle/remote_hold.h": "src/platform/remote_buttons.h",
 }
 
 CONSTANTS = {

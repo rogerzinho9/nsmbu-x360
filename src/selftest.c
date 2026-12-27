@@ -167,7 +167,7 @@ static uint32_t check_platform(void)
 	PadMapState state;
 	pad_map(&pad, &state);
 	CHECK(15, state.buttons == (0x8000 | 0x0800 | 0x0040) && state.left_x > 0.99f && state.left_y == 0 &&
-			state.right_y == 0);
+			state.right_y == 0 && state.tilt == 1);
 
 	static AudioRing ring;
 	static const int16_t stereo[4] = { 16384, -16384, 32767, 0 };

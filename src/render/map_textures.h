@@ -1,0 +1,24 @@
+// The world map's textures, prepared before they are drawn: turning to the view of the whole map from above draws many for
+// the first time at once, and reading and making them in that frame stopped the picture for a quarter of a second.
+#ifndef X360_MAP_TEXTURES_H
+#define X360_MAP_TEXTURES_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// A world's archive is in memory, with this texture (FTEX, a .bfres's) of its model. first: before the others', as the
+// castle's is, which the view from above is of.
+void map_texture_found(uint32_t texture, bool first);
+
+#ifdef __cplusplus
+}
+
+// Between frames, on the render thread: goes on with them, one at most, while the map is drawn and there is memory to spare.
+void map_textures_step();
+#endif
+
+#endif

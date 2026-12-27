@@ -13,6 +13,21 @@ português de Portugal, o único que a Nintendo fez. Os outros idiomas ficam em 
 Este projeto não contém código nem dados do jogo. Use a sua própria cópia. O `nsmbu_game.xex` contém o código
 recompilado dela e o `shaders.bin`, os shaders dela, portanto não os distribua.
 
+## Controles
+
+Como no port de New Super Mario Bros. Wii para o Xbox 360:
+
+| Botão | Na fase | No mapa e nos menus |
+|---|---|---|
+| A | pular | confirmar |
+| B | bolha (vários jogadores) | voltar; no mapa, abre os itens |
+| X | correr, bola de fogo | o mesmo que B |
+| Y | correr, bola de fogo | olhar o mapa |
+| LB, RB | girar | |
+| LT, RT, analógico direito | inclinar | |
+| Start | pausar | menu |
+| Back | | no mapa, a visão de cima |
+
 ## Painel de depuração
 
 Começa desligado. Apertar os dois analógicos juntos (LS+RS) mostra no canto da tela os quadros por segundo, os milissegundos

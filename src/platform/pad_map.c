@@ -72,6 +72,7 @@ void pad_map(const INPUT_GAMEPAD *pad, PadMapState *state)
 		state->buttons |= WII_ZL;
 	if (pad->right_trigger >= TRIGGER_PRESSED)
 		state->buttons |= WII_ZR;
+	state->tilt = (float)((int)pad->right_trigger - (int)pad->left_trigger) / 255.0f;
 	map_stick(pad->thumb_lx, pad->thumb_ly, &state->left_x, &state->left_y);
 	map_stick(pad->thumb_rx, pad->thumb_ry, &state->right_x, &state->right_y);
 }

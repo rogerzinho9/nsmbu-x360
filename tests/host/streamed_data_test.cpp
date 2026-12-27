@@ -50,7 +50,7 @@ int main(int count, char **arguments)
 	fwrite(words.data(), 4, WORDS, file);
 	fclose(file);
 	bool good = true;
-	uint32_t near = 0;
+	uint32_t near = 0, came = 0, asked = 0;
 	// Another thread is short of memory at any time.
 	std::thread([] {
 		for (;;) {
@@ -68,12 +68,26 @@ int main(int count, char **arguments)
 		const uint32_t first = (near + next() % (1 << 18)) % WORDS;
 		const uint32_t bytes = 4 + next() % (next() % 50 ? 6000 : 900000);
 		const uint32_t slot = next() % STREAMED_SLOTS;
+		// Asked for ahead of time: what is said to be here must be read right all the same, and mostly it does get here.
+		if (round % 40 == 0) {
+			const uint32_t ahead = X360_STREAMED_BASE + next() % (WORDS - 60000) * 4;
+			bool ready = false;
+			for (uint32_t i = 0; i < 100 && !ready; i++) {
+				ready = streamed_ready(ahead, 200000);
+				if (!ready)
+					std::this_thread::sleep_for(std::chrono::microseconds(50));
+			}
+			came += ready;
+			asked += round < 40000;
+		}
 		const uint32_t place = streamed_read(slot, X360_STREAMED_BASE + first * 4, bytes);
 		const uint8_t *const read = (const uint8_t *)g_slots[slot].data();
 		good &= place && !memcmp(read, &words[first], bytes);
 		streamed_done();
 	}
 	streamed_log_use();
+	printf("%u of %u came before their use\n", came, asked);
+	good &= came > asked / 2;
 	remove(g_name);
 	puts(good ? "PASS" : "FAIL");
 	fflush(stdout);

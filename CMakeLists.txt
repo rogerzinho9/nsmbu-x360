@@ -145,6 +145,7 @@ add_executable(nsmbu_game EXCLUDE_FROM_ALL
 	src/world_cache.c
 	src/yaz0.c
 	src/platform/audio_ring.c
+	src/platform/course_menu.c
 	src/platform/pad_map.c
 	src/platform/posix_missing.c
 	src/render/d3d9_device.c

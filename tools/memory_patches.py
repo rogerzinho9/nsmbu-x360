@@ -113,11 +113,15 @@ HOOKS = {
     # The six buffers agl's renderer records its commands in, 4 MB each: the title uses 0.3 of all of them.
     0x02A0DAE4: "if (r28 > 0x100000u) r28 = 0x100000u;",
 }
+# The steps in which the game's menus wait for a choice, the pause menu's among them (src/platform/course_menu.h).
+for step in (0x02515644, 0x025160E8, 0x0251F66C, 0x0253E5C8, 0x0253EC34, 0x02562F50, 0x02565864, 0x025CF1B8, 0x025D1C5C, 0x025D49B0,
+             0x025D9128):
+    HOOKS[step] = "course_menu_waits();"
 for call in SPARSE_CALLS:
     HOOKS[call], HOOKS[call + 4] = SPARSE % 1, SPARSE % 0
 HOOK_MARK = "/* tools/memory_patches.py */"
 DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "platform/sound_stream.h", "world_cache.h",
-                                                                               "yaz0.h"))
+                                                                               "yaz0.h", "platform/course_menu.h"))
 
 
 def add_hooks(text, left):

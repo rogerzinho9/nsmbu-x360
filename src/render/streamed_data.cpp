@@ -40,6 +40,8 @@ std::condition_variable g_changed;
 uint8_t *g_memory;
 uint32_t g_block_count, g_frame, g_last_read, g_center, g_waiting;
 bool g_center_known, g_loading_ahead;
+// Blocks asked for ahead of their use, first and past the last.
+uint32_t g_wanted, g_wanted_end;
 Block g_blocks[BLOCKS_MOST];
 
 Block *find(uint32_t number)
@@ -89,10 +91,17 @@ bool load(std::unique_lock<std::mutex> &lock, FILE *file, Block &block, uint32_t
 // The nearest block to the last one asked for that isn't here and has a place, or none.
 bool next_ahead(uint32_t &number, Block *&to)
 {
-	if (!g_memory || !g_center_known || g_waiting)
+	if (!g_memory || g_waiting)
 		return false;
 	to = place();
-	if (!to || (to->state == READY && g_frame - to->used < OLD_FRAMES))
+	if (!to)
+		return false;
+	for (; g_wanted < g_wanted_end; g_wanted++)
+		if (!find(g_wanted)) {
+			number = g_wanted;
+			return true;
+		}
+	if (!g_center_known || (to->state == READY && g_frame - to->used < OLD_FRAMES))
 		return false;
 	for (uint32_t away = 1; away < g_block_count; away++)
 		for (const uint32_t candidate : { g_center + away, g_center - away })
@@ -119,8 +128,10 @@ void read_ahead()
 		g_loading_ahead = false;
 		g_changed.notify_all();
 		g_ahead += good;
-		if (!good)
+		if (!good) {
 			g_center_known = false;
+			g_wanted = g_wanted_end = 0;
+		}
 		// The sounds are read from the same disk.
 		lock.unlock();
 		streamed_host_sleep(PAUSE_MS);
@@ -134,6 +145,7 @@ void free_blocks(std::unique_lock<std::mutex> &lock)
 	if (!g_memory)
 		return;
 	g_center_known = false;
+	g_wanted = g_wanted_end = 0;
 	g_changed.wait(lock, [] { return !g_loading_ahead && !g_waiting; });
 	if (!g_memory)
 		return;
@@ -162,6 +174,14 @@ bool open()
 		std::thread(read_ahead).detach();
 	}
 	return true;
+}
+
+void find_memory()
+{
+	for (uint32_t count = BLOCKS_MOST; !g_memory && count >= BLOCKS_LEAST; count /= 2) {
+		g_memory = (uint8_t *)streamed_host_memory(count * BLOCK_BYTES);
+		g_block_count = g_memory ? count : 0;
+	}
 }
 
 bool copy_block(std::unique_lock<std::mutex> &lock, uint32_t number, uint32_t from, uint32_t bytes, uint8_t *to)
@@ -196,10 +216,7 @@ uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes)
 	g_asked++;
 	std::unique_lock<std::mutex> lock(g_mutex);
 	g_last_read = g_frame;
-	for (uint32_t count = BLOCKS_MOST; !g_memory && count >= BLOCKS_LEAST; count /= 2) {
-		g_memory = (uint8_t *)streamed_host_memory(count * BLOCK_BYTES);
-		g_block_count = g_memory ? count : 0;
-	}
+	find_memory();
 	if (!g_memory) {
 		lock.unlock();
 		if (fseek(g_file, (long)offset, SEEK_SET))
@@ -222,6 +239,32 @@ uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes)
 	g_waiting--;
 	g_changed.notify_all();
 	return good ? (uint32_t)(uintptr_t)to : 0;
+}
+
+bool streamed_ready(uint32_t address, uint32_t bytes)
+{
+	if (!open() || !g_ahead_file || !bytes || address < X360_STREAMED_BASE)
+		return false;
+	const uint32_t offset = address - X360_STREAMED_BASE;
+	const uint32_t first = offset / BLOCK_BYTES, end = std::min((offset + bytes - 1) / BLOCK_BYTES + 1, g_file_blocks);
+	std::unique_lock<std::mutex> lock(g_mutex);
+	g_last_read = g_frame;
+	find_memory();
+	if (!g_memory || end - first > g_block_count / 2)
+		return false;
+	bool ready = true;
+	for (uint32_t number = first; number < end; number++) {
+		Block *const block = find(number);
+		if (block)
+			block->used = g_frame;
+		ready &= block && block->state == READY;
+	}
+	if (!ready && (g_wanted >= g_wanted_end || g_wanted < first || g_wanted_end != end)) {
+		g_wanted = first;
+		g_wanted_end = end;
+		g_changed.notify_all();
+	}
+	return ready;
 }
 
 bool streamed_quick()

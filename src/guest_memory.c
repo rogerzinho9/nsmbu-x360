@@ -118,6 +118,8 @@ static uint32_t free_kb(void)
 	return NT_SUCCESS(MmQueryStatistics(&statistics)) ? statistics.title.available_pages * (KERNEL_PAGE_BYTES >> 10) : ~0u;
 }
 
+uint32_t guest_memory_free_mb(void) { return free_kb() >> 10; }
+
 static uint32_t this_thread(void)
 {
 #ifdef X360_HOST_TEST

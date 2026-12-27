@@ -18,6 +18,7 @@
 #include "gx2/gx2.h"
 #include "latte_draw.h"
 #include "latte_texture.h"
+#include "map_textures.h"
 #include "render_idle.h"
 #include "render_targets.h"
 #include "shader_cache.h"
@@ -209,7 +210,10 @@ void swap()
 	targets_present(g_shown ? targets_find(g_shown) : nullptr);
 	debug_panel_end_frame((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
 		std::chrono::steady_clock::now() - begin).count());
-	trim(guest_memory_short());
+	const bool memory_short = guest_memory_short();
+	if (!memory_short)
+		map_textures_step();
+	trim(memory_short);
 	render::note_host_present();
 	debug_stage(STAGE_SHOW);
 	if (frame == 1 || frame % kFramesPerReport == 0)

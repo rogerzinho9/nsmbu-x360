@@ -109,6 +109,26 @@ void write_lines(uint64_t spent)
 		(unsigned)shaders.compiled, (unsigned)shaders.failed);
 }
 
+// What a frame that stopped the picture was at, whether the panel is shown or not. The first many of them only.
+void log_slow(uint64_t spent)
+{
+	constexpr uint64_t SLOW = 100'000'000;
+	constexpr uint32_t LOGGED_MOST = 150;
+	static uint32_t logged;
+	static uint64_t stages[STAGE_COUNT], waited, reads;
+	if (spent >= SLOW && logged < LOGGED_MOST) {
+		logged++;
+		const auto ms = [&](DebugStage stage) { return (unsigned)((double)(g_debug_stages[stage] - stages[stage]) / TICKS_PER_MS); };
+		LOG("[x360] slow frame, %u ms: waiting for the game %u, shaders %u, textures %u, buffers %u, vertices %u, drawing %u; "
+			"%u of it reading textures", (unsigned)(spent / 1000000), (unsigned)((g_debug_waited_for_game - waited) / 1000000),
+			ms(STAGE_SHADERS), ms(STAGE_TEXTURES), ms(STAGE_TARGETS), ms(STAGE_INDICES) + ms(STAGE_VERTICES), ms(STAGE_DRAW),
+			(unsigned)((double)(g_debug_reads - reads) / TICKS_PER_MS));
+	}
+	std::copy_n(g_debug_stages, STAGE_COUNT, stages);
+	waited = g_debug_waited_for_game;
+	reads = g_debug_reads;
+}
+
 }
 
 void debug_panel_open()
@@ -142,6 +162,7 @@ void debug_panel_end_frame(uint64_t present_nanoseconds)
 	}
 	const uint64_t frame = time - g_last_frame;
 	g_last_frame = time;
+	log_slow(frame);
 	g_longest = std::max(g_longest, frame);
 	g_shortest = std::min(g_shortest, frame);
 	g_present += present_nanoseconds;

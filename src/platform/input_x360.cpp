@@ -1,11 +1,17 @@
 // Replaces the runtime's SDL input (nsmbu-recomp/runtime/src/platform/input_sdl.cpp): controller n is player n.
-// Still missing, and not faked: rumble, the on-screen keyboard and tilting with the right stick.
+// What each button does is in remote_buttons.h, for the Wii Remote, and here for the GamePad. Still missing, and not faked:
+// rumble and the on-screen keyboard.
 #include "input/input.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <mutex>
 
+#include "course_menu.h"
+#include "hle/pad_players.h"
+#include "input/input_map.h"
+#include "input/motion/motion.h"
 #include "pad_map.h"
 #include "xsdk/log.h"
 
@@ -36,6 +42,17 @@ PadState read(int player)
 	out.ly = pad.left_y;
 	out.rx = pad.right_x;
 	out.ry = pad.right_y;
+	// The right stick and the triggers tilt what moves with the controller.
+	static std::once_flag bound;
+	std::call_once(bound, [] { motion::set_tilt_bound(true); });
+	const bool playing = !input_map::menu_navigation() && !course_menu_open();
+	if (playing) {
+		out.buttons &= ~(kZL | kZR);
+		out.rx = std::clamp(out.rx + pad.tilt, -1.0f, 1.0f);
+	} else if (player == 0 && gamepad_is_player_one()) {
+		// On the GamePad B opens the map's items and L looks around: X and Y do too, as with the Wii Remote.
+		out.buttons |= (out.buttons & kX ? kB : 0u) | (out.buttons & kY ? kL : 0u);
+	}
 	return out;
 }
 PadState read() { return read(0); }

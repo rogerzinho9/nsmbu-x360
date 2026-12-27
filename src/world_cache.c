@@ -1,9 +1,12 @@
+// For memmem.
+#define _GNU_SOURCE 1
 #include "world_cache.h"
 
 #include <string.h>
 
 #include "funcs.h"
 #include "guest_memory.h"
+#include "render/map_textures.h"
 #include "x360_streamed_data.h"
 #include "xsdk/log.h"
 
@@ -80,9 +83,14 @@ void world_cache_unpacked(uint32_t data, uint32_t bytes)
 	const uint32_t end = data + ld32(data + SARC_BYTES);
 	if (end > data + bytes || ld32(end - 4) != X360_STREAMED_MARK)
 		return;
+	// The archive's list of names is at its start: the castle's are CS_W8a's and CS_W8b's.
+	enum { NAMES_BYTES = 0x200, FTEX = 0x46544558, IMAGE_PLACE = 0xB0 };
+	const bool castle = memmem((const void *)(uintptr_t)data, bytes < NAMES_BYTES ? bytes : NAMES_BYTES, "CS_W8", 5);
 	const uint32_t count = ld32(end - 8);
 	for (uint32_t i = 0; i < count; i++) {
 		const uint32_t place = data + ld32(end - 8 - (count - i) * 4);
 		st32(place, ld32(place) - place);
+		if (place - data >= IMAGE_PLACE && ld32(place - IMAGE_PLACE) == FTEX)
+			map_texture_found(place - IMAGE_PLACE, castle);
 	}
 }

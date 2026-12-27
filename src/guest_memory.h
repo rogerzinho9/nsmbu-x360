@@ -58,6 +58,8 @@ bool guest_memory_touch(uint32_t address);
 bool guest_memory_has(uint32_t address, uint32_t bytes);
 // The same, once those of its pages that are in use and weren't touched yet have some too.
 bool guest_memory_give(uint32_t address, uint32_t bytes);
+// The console's memory nobody has.
+uint32_t guest_memory_free_mb(void);
 // Memory is short, or a thread of the game waits for some: the renderer frees what it can make again, then says so.
 bool guest_memory_short(void);
 void guest_memory_trimmed(void);
