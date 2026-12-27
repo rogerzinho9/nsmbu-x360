@@ -42,6 +42,7 @@ bool guest_memory_make_room() { return false; }
 bool guest_memory_is_on_demand() { return true; }
 uint32_t streamed_read(uint32_t, uint32_t, uint32_t) { return 0; }
 void streamed_done() {}
+bool streamed_later(uint32_t, uint32_t) { return false; }
 bool streamed_quick() { return true; }
 extern "C" {
 volatile uint32_t *xsdk_gpu_alloc(uint32_t bytes)

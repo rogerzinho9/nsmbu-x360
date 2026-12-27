@@ -17,6 +17,16 @@ enum { STREAMED_INDICES = 16, STREAMED_TEXTURE = 17, STREAMED_SLOTS = 18 };
 // Reads these bytes from the file and returns where they are, an address the guest's own can stand in for, or 0. They stay
 // there until the next read into the same slot. What the file doesn't have is zero.
 uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes);
+// Whether what needs these bytes is left for a later frame, as they aren't here: then the thread that reads gets them before
+// anything else, and nothing has to stop the picture for them. In a map's first frames the answer is no, and streamed_read
+// waits: there is no picture yet. It is also no if they would never come.
+bool streamed_later(uint32_t address, uint32_t bytes);
+// Whether that said yes since the last call.
+bool streamed_took_later();
+// In the map's first frames, when what is drawn is waited for.
+bool streamed_opening();
+// The map is about to be there anew: what its last visit started with is read now, on any thread.
+void streamed_prepare();
 // Whether these bytes are here already; if not, the thread that reads ahead gets them before anything else. For what isn't
 // needed yet. False for good if there is no memory for blocks.
 bool streamed_ready(uint32_t address, uint32_t bytes);
@@ -24,8 +34,8 @@ bool streamed_ready(uint32_t address, uint32_t bytes);
 void streamed_done();
 // Whether reads come from memory, as a rule: without that each is a wait for the disk.
 bool streamed_quick();
-// Once a frame: what was read goes back when nothing asks for any for a while, or memory is short.
-void streamed_end_frame(bool memory_short);
+// Once a frame, map_drawn if the map was in it: what was read goes back when nothing asks for any for a while, or memory is short.
+void streamed_end_frame(bool memory_short, bool map_drawn);
 // Gives back the blocks' memory, from any thread but the one that reads: the next read has them again if there is room.
 void streamed_give_back();
 // For the log: reads and bytes since the last call.

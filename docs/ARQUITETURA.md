@@ -72,7 +72,12 @@ devolve a memória e só a da GPU fica (`texture_cache.cpp`, `guest_memory_take`
 
 **Os mundos do mapa são lidos do disco.** O mapa mantém os nove mundos carregados, 130 MB. `shrink_assets.py` separa os dados
 da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x40000000 são nomes para os bytes desse arquivo
-(`streamed_data.cpp`), lidos no primeiro desenho, por um cache que lê adiante em volta do último pedido.
+(`streamed_data.cpp`). Uma thread lê todos, na ordem: o que um desenho espera, o que a última visita ao mapa usou primeiro
+(a leitura começa quando a cena do mapa é criada), a geometria do mundo atual, a dos outros já vistos. Depois da abertura, um
+desenho cujos dados ainda não chegaram fica para um quadro seguinte, em vez de parar a imagem.
+
+**O controle é lido a cada 8 ms, fora do passo do jogo** (`input_x360.cpp`). Um toque mais curto que um quadro lento fica
+guardado até o próximo passo.
 
 **A cena é desenhada em 1024x576**, para caber na eDRAM de uma vez, e os blocos comuns a todas as fases em 1024x256. O desfoque do fundo, o FXAA e a
 imagem do GamePad não são feitos.

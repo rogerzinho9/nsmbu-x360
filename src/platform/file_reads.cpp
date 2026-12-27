@@ -1,6 +1,7 @@
 #include "file_reads.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -158,6 +159,16 @@ Open *find(std::FILE *file)
 
 }
 
+void file_reads_slow(const char *what, size_t bytes, uint64_t us)
+{
+	// Slower than a disk that turns ever is; the first many only.
+	constexpr uint64_t kSlow = 300'000;
+	constexpr uint32_t kLoggedMost = 40;
+	static std::atomic<uint32_t> logged;
+	if (us >= kSlow && us / 1000 > bytes / 8192 && logged++ < kLoggedMost)
+		xsdk_log_write("[x360] slow disk: %u KB of %s took %u ms", (unsigned)(bytes >> 10), what, (unsigned)(us / 1000));
+}
+
 void file_reads_whole(std::FILE *file)
 {
 	if (file)
@@ -181,6 +192,7 @@ size_t file_reads_read(void *to, size_t bytes, std::FILE *file)
 	if (large && read == bytes)
 		start_ahead(bytes, file, position + (long)read);
 	const uint64_t taken = now_us() - began;
+	file_reads_slow("a file of the game", read, taken);
 	const std::lock_guard<std::mutex> lock(g_mutex);
 	g_all.add((uint32_t)read, taken);
 	Open *open = find(file);

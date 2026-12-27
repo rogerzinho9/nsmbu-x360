@@ -1,6 +1,7 @@
 #include "dxt5.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace {
 
@@ -46,22 +47,30 @@ uint64_t alpha_bits(const Block &block, int &first, int &second)
 
 uint32_t color_bits(const Block &block, uint32_t &first, uint32_t &second)
 {
-	// The two texels furthest apart. What is transparent has no say.
-	int from = -1, to = -1, furthest = -1;
-	for (uint32_t i = 0; i < TEXELS; i++)
-		for (uint32_t j = i; j < TEXELS; j++) {
-			if (!block.texels[i][3] || !block.texels[j][3])
+	// Two texels about as far apart as any: the furthest from the first, and the furthest from that. What is transparent has
+	// no say.
+	int from = -1, to = -1;
+	const auto furthest = [&](int other) {
+		int found = other, most = -1;
+		for (uint32_t i = 0; i < TEXELS; i++) {
+			if (!block.texels[i][3])
 				continue;
 			int distance = 0;
 			for (uint32_t axis = 0; axis < 3; axis++) {
-				const int apart = block.texels[i][axis] - block.texels[j][axis];
+				const int apart = block.texels[i][axis] - block.texels[other][axis];
 				distance += apart * apart;
 			}
-			if (distance > furthest) {
-				furthest = distance;
-				from = (int)i;
-				to = (int)j;
+			if (distance > most) {
+				most = distance;
+				found = (int)i;
 			}
+		}
+		return found;
+	};
+	for (uint32_t i = 0; i < TEXELS && from < 0; i++)
+		if (block.texels[i][3]) {
+			from = furthest((int)i);
+			to = furthest(from);
 		}
 	first = second = 0;
 	if (from < 0)
@@ -113,8 +122,16 @@ std::vector<uint8_t> dxt5_encode(const uint8_t *rgba, uint32_t width, uint32_t h
 	for (uint32_t y = 0; y + 4 <= height; y += 4)
 		for (uint32_t x = 0; x + 4 <= width; x += 4) {
 			Block block;
-			for (uint32_t i = 0; i < TEXELS; i++)
-				std::copy_n(rgba + ((size_t)(y + i / 4) * width + x + i % 4) * 4, 4, block.texels[i]);
+			for (uint32_t row = 0; row < 4; row++)
+				memcpy(block.texels[row * 4], rgba + ((size_t)(y + row) * width + x) * 4, 16);
+			// Most of a font's picture is empty.
+			uint32_t alpha = 0;
+			for (const auto &texel : block.texels)
+				alpha |= texel[3];
+			if (!alpha) {
+				to += BLOCK_BYTES;
+				continue;
+			}
 			int high, low;
 			uint32_t first, second;
 			const uint64_t alphas = alpha_bits(block, high, low);

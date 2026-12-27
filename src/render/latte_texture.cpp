@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <type_traits>
 
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
@@ -145,7 +146,21 @@ static uint32_t level_address(const LatteTextureInfo &info, uint32_t level)
 
 static void swap_units(std::vector<uint8_t> &rows, uint32_t unit_bytes)
 {
-	if (unit_bytes > 1)
+	const auto swap = [&](auto unit) {
+		for (size_t i = 0; i + sizeof unit <= rows.size(); i += sizeof unit) {
+			memcpy(&unit, &rows[i], sizeof unit);
+			if constexpr (sizeof unit == 2)
+				unit = __builtin_bswap16(unit);
+			else
+				unit = __builtin_bswap32(unit);
+			memcpy(&rows[i], &unit, sizeof unit);
+		}
+	};
+	if (unit_bytes == 2)
+		swap(uint16_t{});
+	else if (unit_bytes == 4)
+		swap(uint32_t{});
+	else if (unit_bytes > 1)
 		for (size_t i = 0; i + unit_bytes <= rows.size(); i += unit_bytes)
 			std::reverse(rows.begin() + i, rows.begin() + i + unit_bytes);
 }
@@ -177,9 +192,20 @@ bool latte_texture_decode(const LatteTextureInfo &info, uint32_t level, uint32_t
 		level ? info.mip_address & SWIZZLE_BITS : info.swizzle);
 	if (level == 1 && elements.macro)
 		address &= ~SWIZZLE_BITS;
-	for (uint32_t y = first; y < end; y++)
-		for (uint32_t x = 0; x < width; x++, output += format.block_bytes)
-			memcpy(output, guest_base + address + elements.offset(x, y), format.block_bytes);
+	// A copy of a size known here is a load and a store; of any other, a call for each of a million texels.
+	const auto copy = [&]<size_t BYTES>(std::integral_constant<size_t, BYTES>) {
+		for (uint32_t y = first; y < end; y++)
+			for (uint32_t x = 0; x < width; x++, output += BYTES)
+				memcpy(output, guest_base + address + elements.offset(x, y), BYTES);
+	};
+	switch (format.block_bytes) {
+	case 1: copy(std::integral_constant<size_t, 1>{}); break;
+	case 2: copy(std::integral_constant<size_t, 2>{}); break;
+	case 4: copy(std::integral_constant<size_t, 4>{}); break;
+	case 8: copy(std::integral_constant<size_t, 8>{}); break;
+	case 16: copy(std::integral_constant<size_t, 16>{}); break;
+	default: return false;
+	}
 	swap_units(rows, format.unit_bytes);
 	return true;
 }

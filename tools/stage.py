@@ -319,6 +319,21 @@ void decode(Voice& v, float* out) {
     (r"    float buf\[kSamples\];\n(?=    for \(Voice& v : g_voices\))", "    float buf[kSamples];\n    sound_stream_frame();\n"),
     (r"        decode\(v, buf\);\n", "        if (!samples_ready(v)) continue;\n        decode(v, buf);\n"),
 ]
+# In each step on the map with no direction held, it took START and BACK out of what the game had read of the controllers,
+# and Y pressed B as well. It meant to do that in the view of the whole map alone, but the byte it knows that by is 1 for as
+# long as the map is there; and the player can press B.
+EDITS["src/hooks/cs_probe.cpp"] = [
+    (r"(extern \"C\" void nsmbu_align_map_camera\(Cpu\* c\) \{\n)    release_map_view_on_shoulder\(c\);\n",
+     "[[maybe_unused]] static void (*const g_not_called)(Cpu*) = release_map_view_on_shoulder;\n"
+     "extern \"C\" void nsmbu_align_map_camera(Cpu*) {\n"
+     "    input::step_done();\n"),
+    (r"(    if \(factory == GC\(0x0202B4C8\)\) \{\n)",
+     "    LOG(\"[scene] made by %08X\", factory);\n    if (factory == GC(0x0202B4C8)) {\n"),
+    # The map's loading begins, from the saves or from a course. 0202B4C8 is a course, which needs that memory.
+    (r'        LOG\("\[scene\] CourseSelect from save \(controller %s\)",\n(.*?;)\n',
+     '    {\n        map_prepare();\n        LOG("[scene] CourseSelect from save (controller %s)",\n'
+     '            guest_has_pro_controller() ? "Pro Controller" : "Wii Remote");\n    }\n'),
+    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "input_steps.h"\n#include "map_textures.h"\n')]
 # This project's renderer takes Vulkan's place, so what upstream asks of Vulkan it asks of ours.
 EDITS["src/gfx/renderer.cpp"] = [
     (r"void select_decompiler_api\(render::Api api\);\n",

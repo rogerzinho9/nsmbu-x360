@@ -196,7 +196,7 @@ void trim(bool memory_short)
 {
 	texture_cache_trim(memory_short);
 	vertex_stream_trim(memory_short);
-	streamed_end_frame(memory_short);
+	streamed_end_frame(memory_short, texture_cache_map_drawn());
 	targets_trim(memory_short);
 	guest_memory_trimmed();
 }

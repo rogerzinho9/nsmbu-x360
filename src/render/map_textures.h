@@ -13,6 +13,8 @@ extern "C" {
 // A world's archive is in memory, with this texture (FTEX, a .bfres's) of its model. first: before the others', as the
 // castle's is, which the view from above is of.
 void map_texture_found(uint32_t texture, bool first);
+// The map is being loaded: what its last visit drew first is read from the disk already.
+void map_prepare(void);
 
 #ifdef __cplusplus
 }

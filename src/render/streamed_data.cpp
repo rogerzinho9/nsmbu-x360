@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <bitset>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "streamed_data_host.h"
@@ -14,13 +18,21 @@
 namespace {
 
 // The file comes in blocks of this size, which stay for the next draws: read one by one, a draw's few kilobytes cost a
-// trip of the disk each, and a step of the map asks for hundreds. While nothing waits, a thread reads what is around the
-// last block asked for: a world's data is together in the file and all of it fits, so walking finds it here.
-constexpr uint32_t BLOCK_BYTES = 64 << 10, BLOCKS_MOST = 256, BLOCKS_LEAST = 32;
+// trip of the disk each, and a step of the map asks for hundreds. One thread reads all of them, so that the disk goes
+// along the file, many at once where they follow each other. In this order: what a draw needs; what the map's last visit
+// started with; the rest of the vertices and indices of the world a draw was of, 3 to 7 MB that are together in the file,
+// and then of the others it has drawn and the castle, which the view from above shows; and what is around the last block that wasn't here.
+constexpr uint32_t BLOCK_BYTES = 64 << 10, BLOCKS_MOST = 256, BLOCKS_LEAST = 32, BLOCKS_AT_ONCE = 8;
+constexpr uint32_t FILE_BLOCKS_MOST = 4096, URGENT_MOST = 256, NONE = UINT32_MAX;
 // In frames: a block nothing read for this long gives its place to one read ahead; and after this long without a read
 // the map isn't there any more, and all of it goes back.
 constexpr uint32_t OLD_FRAMES = 600, GONE_FRAMES = 300;
 constexpr uint32_t PAUSE_MS = 2;
+// In frames with the map: those that wait for what they draw, those whose blocks the next visit reads first, and how many
+// in a row may leave something for later before one waits after all.
+constexpr uint32_t OPENING_FRAMES = 20, FIRST_FRAMES = 90, LATER_MOST = 45;
+// A read that takes this long is logged, the first many of them.
+constexpr uint32_t SLOW_MS = 300, SLOW_LOGGED_MOST = 40;
 
 enum State : uint8_t { EMPTY, LOADING, READY };
 struct Block {
@@ -43,6 +55,31 @@ bool g_center_known, g_loading_ahead;
 // Blocks asked for ahead of their use, first and past the last.
 uint32_t g_wanted, g_wanted_end;
 Block g_blocks[BLOCKS_MOST];
+
+struct Blocks {
+	uint32_t next, end;
+};
+// What draws need, by number; one that couldn't be read; and whether blocks are read one by one, as many at once failed.
+std::vector<uint32_t> g_urgent;
+uint32_t g_failed = NONE;
+bool g_one_by_one;
+// Each world's vertices and indices, and what is left to look at of the last one's.
+Blocks g_worlds[X360_STREAMED_WORLDS_MOST], g_world;
+uint32_t g_world_count, g_world_now = NONE;
+// The worlds gone on with after that one, a bit each: those anything was drawn of so far, and the castle, which is
+// CS_W8a and CS_W8b of the twelve.
+constexpr uint32_t CASTLE = 1u << 8 | 1u << 9, ALL_WORLDS = 12;
+uint32_t g_drawn_worlds, g_next_worlds;
+// Frames the map was drawn in and, since the last one, those it wasn't.
+uint32_t g_shown, g_absent;
+// The blocks its first frames asked for, and those of the last visit that are read ahead of this one.
+std::bitset<FILE_BLOCKS_MOST> g_first;
+std::vector<uint32_t> g_again;
+bool g_prepared;
+// Frames in a row that left something for later.
+uint32_t g_later_frames;
+bool g_later_now, g_took_later;
+std::atomic<uint32_t> g_later;
 
 Block *find(uint32_t number)
 {
@@ -68,40 +105,102 @@ Block *place()
 
 uint8_t *bytes_of(const Block &block) { return g_memory + (&block - g_blocks) * BLOCK_BYTES; }
 
-// Reads a block into its place, with the lock let go of meanwhile. What the file doesn't have is zero.
-bool load(std::unique_lock<std::mutex> &lock, FILE *file, Block &block, uint32_t number)
+bool fresh(const Block &block) { return block.state == LOADING || (block.state == READY && g_frame - block.used < OLD_FRAMES); }
+
+// Reads blocks that follow each other into places that do, with the lock let go of meanwhile. What the file doesn't have is
+// zero.
+bool load(std::unique_lock<std::mutex> &lock, FILE *file, Block *blocks, uint32_t number, uint32_t count)
 {
-	block = { number, g_frame, LOADING };
-	uint8_t *const to = bytes_of(block);
+	for (uint32_t i = 0; i < count; i++)
+		blocks[i] = { number + i, g_frame, LOADING };
+	uint8_t *const to = bytes_of(*blocks);
+	const uint32_t bytes = count * BLOCK_BYTES;
 	lock.unlock();
+	const auto began = std::chrono::steady_clock::now();
 	const bool found = !fseek(file, (long)(number * BLOCK_BYTES), SEEK_SET);
-	const size_t read = found ? fread(to, 1, BLOCK_BYTES, file) : 0;
-	const bool good = found && (read == BLOCK_BYTES || !ferror(file));
+	const size_t read = found ? fread(to, 1, bytes, file) : 0;
+	const bool good = found && (read == bytes || !ferror(file));
 	clearerr(file);
 	if (good)
-		memset(to + read, 0, BLOCK_BYTES - read);
+		memset(to + read, 0, bytes - read);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+	static std::atomic<uint32_t> logged;
+	if (ms >= SLOW_MS && logged++ < SLOW_LOGGED_MOST)
+		streamed_host_log("[x360] slow disk: %u KB of the world map took %u ms", (unsigned)(read >> 10), (unsigned)ms);
 	g_reads++;
 	g_bytes += (uint32_t)read;
 	lock.lock();
-	block.state = good ? READY : EMPTY;
+	for (uint32_t i = 0; i < count; i++)
+		blocks[i].state = good ? READY : EMPTY;
 	g_changed.notify_all();
 	return good;
 }
 
-// The nearest block to the last one asked for that isn't here and has a place, or none.
-bool next_ahead(uint32_t &number, Block *&to)
+void want(uint32_t number)
 {
-	if (!g_memory || g_waiting)
+	if (g_urgent.size() < URGENT_MOST && std::find(g_urgent.begin(), g_urgent.end(), number) == g_urgent.end())
+		g_urgent.push_back(number);
+}
+
+// Goes on with the vertices and indices of the world this block has some of.
+void want_world(uint32_t number)
+{
+	for (uint32_t i = 0; i < g_world_count; i++)
+		if (i != g_world_now && number >= g_worlds[i].next && number < g_worlds[i].end) {
+			g_drawn_worlds |= 1u << i;
+			g_world_now = i;
+			g_world = g_worlds[i];
+			g_next_worlds = (g_drawn_worlds | (g_world_count == ALL_WORLDS ? CASTLE : 0)) & ~(1u << i);
+			return;
+		}
+}
+
+// The next block to read, its place, and whether a draw needs it. False if there is none, or no place for it.
+bool next_block(uint32_t &number, Block *&to, bool &urgent)
+{
+	if (!g_memory)
 		return false;
 	to = place();
 	if (!to)
+		return false;
+	std::erase_if(g_urgent, [](uint32_t wanted) { return find(wanted); });
+	urgent = !g_urgent.empty();
+	if (urgent) {
+		// Along the file from where the disk is, then from its start.
+		static uint32_t last;
+		const auto better = [](uint32_t a, uint32_t b) { return (a < last) != (b < last) ? a >= last : a < b; };
+		const auto best = std::min_element(g_urgent.begin(), g_urgent.end(), better);
+		number = last = *best;
+		g_urgent.erase(best);
+		return true;
+	}
+	if (g_waiting)
 		return false;
 	for (; g_wanted < g_wanted_end; g_wanted++)
 		if (!find(g_wanted)) {
 			number = g_wanted;
 			return true;
 		}
-	if (!g_center_known || (to->state == READY && g_frame - to->used < OLD_FRAMES))
+	if (fresh(*to))
+		return false;
+	while (!g_again.empty()) {
+		number = g_again.back();
+		g_again.pop_back();
+		if (!find(number))
+			return true;
+	}
+	for (;;) {
+		for (; g_world.next < g_world.end; g_world.next++)
+			if (!find(g_world.next)) {
+				number = g_world.next;
+				return true;
+			}
+		if (!g_next_worlds)
+			break;
+		g_world = g_worlds[std::countr_zero(g_next_worlds)];
+		g_next_worlds &= g_next_worlds - 1;
+	}
+	if (!g_center_known)
 		return false;
 	for (uint32_t away = 1; away < g_block_count; away++)
 		for (const uint32_t candidate : { g_center + away, g_center - away })
@@ -109,29 +208,46 @@ bool next_ahead(uint32_t &number, Block *&to)
 				number = candidate;
 				return true;
 			}
+	g_center_known = false;
 	return false;
 }
 
-void read_ahead()
+void read_blocks()
 {
 	streamed_host_thread();
 	std::unique_lock<std::mutex> lock(g_mutex);
 	for (;;) {
 		uint32_t number;
 		Block *to;
-		if (!next_ahead(number, to)) {
+		bool urgent;
+		if (!next_block(number, to, urgent)) {
 			g_changed.wait(lock);
 			continue;
 		}
+		// Those that follow it too, while there is room after its place.
+		uint32_t count = 1;
+		while (!g_one_by_one && count < BLOCKS_AT_ONCE && to + count < g_blocks + g_block_count && !fresh(to[count]) &&
+			number + count < g_file_blocks && !find(number + count))
+			count++;
 		g_loading_ahead = true;
-		const bool good = load(lock, g_ahead_file, *to, number);
+		const bool good = load(lock, g_ahead_file, to, number, count);
 		g_loading_ahead = false;
-		g_changed.notify_all();
-		g_ahead += good;
-		if (!good) {
+		g_ahead += good && !urgent;
+		if (!good && count > 1) {
+			if (urgent)
+				want(number);
+		} else if (!good) {
+			g_failed = number;
 			g_center_known = false;
 			g_wanted = g_wanted_end = 0;
+			g_world.next = g_world.end;
+			g_next_worlds = 0;
+			g_again.clear();
 		}
+		g_one_by_one = !good;
+		g_changed.notify_all();
+		if (urgent)
+			continue;
 		// The sounds are read from the same disk.
 		lock.unlock();
 		streamed_host_sleep(PAUSE_MS);
@@ -146,12 +262,16 @@ void free_blocks(std::unique_lock<std::mutex> &lock)
 		return;
 	g_center_known = false;
 	g_wanted = g_wanted_end = 0;
+	g_again.clear();
+	g_world_now = NONE;
+	g_world = {};
 	g_changed.wait(lock, [] { return !g_loading_ahead && !g_waiting; });
 	if (!g_memory)
 		return;
 	streamed_host_free(g_memory);
 	g_memory = nullptr;
 	g_block_count = 0;
+	g_urgent.clear();
 	std::fill_n(g_blocks, BLOCKS_MOST, Block{});
 }
 
@@ -167,11 +287,19 @@ bool open()
 	}
 	fseek(g_file, 0, SEEK_END);
 	g_file_blocks = ((uint32_t)ftell(g_file) + BLOCK_BYTES - 1) / BLOCK_BYTES;
+	uint32_t head[2 + 2 * X360_STREAMED_WORLDS_MOST] = {};
+	rewind(g_file);
+	if (fread(head, 1, sizeof head, g_file) == sizeof head && head[0] == X360_STREAMED_GEOMETRY_MARK)
+		for (; g_world_count < std::min<uint32_t>(head[1], X360_STREAMED_WORLDS_MOST); g_world_count++) {
+			const uint32_t begin = head[2 + 2 * g_world_count], end = head[3 + 2 * g_world_count];
+			g_worlds[g_world_count] = { begin / BLOCK_BYTES, std::min((end + BLOCK_BYTES - 1) / BLOCK_BYTES, g_file_blocks) };
+		}
+	clearerr(g_file);
 	g_ahead_file = fopen(streamed_host_file(), "rb");
 	setvbuf(g_file, nullptr, _IONBF, 0);
 	if (g_ahead_file) {
 		setvbuf(g_ahead_file, nullptr, _IONBF, 0);
-		std::thread(read_ahead).detach();
+		std::thread(read_blocks).detach();
 	}
 	return true;
 }
@@ -184,20 +312,45 @@ void find_memory()
 	}
 }
 
-bool copy_block(std::unique_lock<std::mutex> &lock, uint32_t number, uint32_t from, uint32_t bytes, uint8_t *to)
+// Notes a block a draw asked for.
+void asked_for(uint32_t number)
 {
+	if (g_shown < FIRST_FRAMES && number < FILE_BLOCKS_MOST)
+		g_first.set(number);
+	want_world(number);
+}
+
+void missed(uint32_t number)
+{
+	g_center = number;
+	g_center_known = true;
+}
+
+bool copy_block(std::unique_lock<std::mutex> &lock, uint32_t number, uint32_t from, uint32_t bytes, uint8_t *to, bool once)
+{
+	asked_for(number);
 	Block *block = find(number);
-	while (block && block->state == LOADING) {
+	while (!block || block->state != READY) {
+		if (!block && !g_ahead_file) {
+			block = place();
+			if (!block || !load(lock, g_file, block, number, 1))
+				return false;
+			break;
+		}
+		if (!block && g_failed == number) {
+			g_failed = NONE;
+			return false;
+		}
+		if (!block) {
+			want(number);
+			missed(number);
+		}
+		g_changed.notify_all();
 		g_changed.wait(lock);
 		block = find(number);
 	}
-	if (!block) {
-		block = place();
-		// All of them being read is one, at most.
-		if (!block || !load(lock, g_file, *block, number))
-			return false;
-	}
-	block->used = g_frame;
+	// What is read only once gives its place before the rest does.
+	block->used = once ? g_frame - OLD_FRAMES / 2 : g_frame;
 	memcpy(to, bytes_of(*block) + from, bytes);
 	return true;
 }
@@ -231,11 +384,9 @@ uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes)
 	for (uint32_t done = 0; good && done < bytes;) {
 		const uint32_t number = (offset + done) / BLOCK_BYTES, from = (offset + done) % BLOCK_BYTES;
 		const uint32_t part = std::min(BLOCK_BYTES - from, bytes - done);
-		good = number >= g_file_blocks || copy_block(lock, number, from, part, to + done);
+		good = number >= g_file_blocks || copy_block(lock, number, from, part, to + done, slot == STREAMED_TEXTURE);
 		done += part;
-		g_center = number;
 	}
-	g_center_known = true;
 	g_waiting--;
 	g_changed.notify_all();
 	return good ? (uint32_t)(uintptr_t)to : 0;
@@ -267,6 +418,73 @@ bool streamed_ready(uint32_t address, uint32_t bytes)
 	return ready;
 }
 
+bool streamed_later(uint32_t address, uint32_t bytes)
+{
+	if (!open() || !g_ahead_file || !bytes || address < X360_STREAMED_BASE)
+		return false;
+	const uint32_t offset = address - X360_STREAMED_BASE;
+	const uint32_t first = offset / BLOCK_BYTES, end = std::min((offset + bytes - 1) / BLOCK_BYTES + 1, g_file_blocks);
+	std::unique_lock<std::mutex> lock(g_mutex);
+	if (g_shown < OPENING_FRAMES || g_later_frames >= LATER_MOST)
+		return false;
+	g_last_read = g_frame;
+	find_memory();
+	if (!g_memory || end - first > g_block_count / 2)
+		return false;
+	bool later = false;
+	for (uint32_t number = first; number < end; number++) {
+		asked_for(number);
+		Block *const block = find(number);
+		if (block)
+			block->used = g_frame;
+		else {
+			want(number);
+			missed(number);
+		}
+		later |= !block || block->state != READY;
+	}
+	if (later) {
+		g_later_now = g_took_later = true;
+		g_later++;
+		g_changed.notify_all();
+	}
+	return later;
+}
+
+bool streamed_took_later() { return std::exchange(g_took_later, false); }
+
+bool streamed_opening()
+{
+	const std::unique_lock<std::mutex> lock(g_mutex);
+	return g_shown < OPENING_FRAMES;
+}
+
+void streamed_prepare()
+{
+	if (!open() || !g_ahead_file)
+		return;
+	std::unique_lock<std::mutex> lock(g_mutex);
+	g_shown = 0;
+	if (g_prepared || g_first.none())
+		return;
+	find_memory();
+	if (!g_memory)
+		return;
+	g_prepared = true;
+	g_last_read = g_frame;
+	// Taken from its end. Some room is left for what this visit adds.
+	g_again.clear();
+	for (uint32_t number = 0; number < std::min(g_file_blocks, FILE_BLOCKS_MOST) && g_again.size() < g_block_count * 3 / 4; number++)
+		if (g_first.test(number))
+			g_again.push_back(number);
+	std::reverse(g_again.begin(), g_again.end());
+	// It has those of many visits by then.
+	if (g_first.count() > BLOCKS_MOST * 3 / 4)
+		g_first.reset();
+	streamed_host_log("[x360] world map: %u KB of its last visit are read ahead", (unsigned)(g_again.size() * (BLOCK_BYTES >> 10)));
+	g_changed.notify_all();
+}
+
 bool streamed_quick()
 {
 	const std::unique_lock<std::mutex> lock(g_mutex);
@@ -281,11 +499,20 @@ void streamed_done()
 			std::vector<uint64_t>().swap(words);
 }
 
-void streamed_end_frame(bool memory_short)
+void streamed_end_frame(bool memory_short, bool map_drawn)
 {
 	std::unique_lock<std::mutex> lock(g_mutex);
 	g_frame++;
-	if (!g_memory || (!memory_short && g_frame - g_last_read < GONE_FRAMES))
+	if (map_drawn) {
+		g_shown++;
+		g_absent = 0;
+		g_prepared = false;
+	} else if (++g_absent == GONE_FRAMES) {
+		g_shown = 0;
+	}
+	g_later_frames = g_later_now ? g_later_frames + 1 : 0;
+	g_later_now = false;
+	if (!g_memory || (!memory_short && (g_shown || g_frame - g_last_read < GONE_FRAMES)))
 		return;
 	free_blocks(lock);
 }
@@ -300,6 +527,6 @@ void streamed_log_use()
 {
 	const uint32_t reads = g_reads.exchange(0), bytes = g_bytes.exchange(0), asked = g_asked.exchange(0), ahead = g_ahead.exchange(0);
 	if (asked || reads)
-		streamed_host_log("[x360] world map: %u asked for, %u reads, %u of them ahead, %u KB; %u KB kept", asked, reads, ahead,
-			bytes >> 10, g_block_count * (BLOCK_BYTES >> 10));
+		streamed_host_log("[x360] world map: %u asked for, %u left for a later frame, %u reads, %u of them ahead, %u KB; %u KB kept",
+			asked, g_later.exchange(0), reads, ahead, bytes >> 10, g_block_count * (BLOCK_BYTES >> 10));
 }

@@ -4,25 +4,56 @@
 #include "input/input.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iterator>
 #include <mutex>
+#include <thread>
 
 #include "course_menu.h"
 #include "hle/pad_players.h"
 #include "input/input_map.h"
 #include "input/motion/motion.h"
+#include "input_steps.h"
 #include "pad_map.h"
+#include "x360_threads.h"
 #include "xsdk/log.h"
+#include "xsdk/thread.h"
 
 namespace input {
 namespace {
 
+PressLatch g_latch[kMaxPlayers];
+std::atomic<bool> g_there[kMaxPlayers];
+
+// The game looks at the controllers once a step, and a step can take a third of a second on the map: what was pressed and
+// let go of between two looks was never seen. This one looks all the time.
+void watch_buttons()
+{
+	constexpr uint32_t PERIOD_MS = 8;
+	x360_place_thread(X360_HARDWARE_CLOCK);
+	for (;;) {
+		for (int player = 0; player < kMaxPlayers; player++) {
+			INPUT_STATE raw{};
+			if (g_there[player].load(std::memory_order_relaxed) && XamInputGetState((uint32_t)player, 0, &raw) == ERROR_SUCCESS)
+				g_latch[player].seen(raw.gamepad.buttons);
+		}
+		xsdk_thread_sleep(PERIOD_MS);
+	}
+}
+
 bool read_pad(int player, PadMapState &state)
 {
 	INPUT_STATE raw{};
-	if (player < 0 || player >= kMaxPlayers || XamInputGetState((uint32_t)player, 0, &raw) != ERROR_SUCCESS)
+	if (player < 0 || player >= kMaxPlayers)
 		return false;
+	static std::once_flag watched;
+	std::call_once(watched, [] { std::thread(watch_buttons).detach(); });
+	const bool there = XamInputGetState((uint32_t)player, 0, &raw) == ERROR_SUCCESS;
+	g_there[player].store(there, std::memory_order_relaxed);
+	if (!there)
+		return false;
+	raw.gamepad.buttons |= g_latch[player].held();
 	pad_map(&raw.gamepad, &state);
 	return true;
 }
@@ -30,6 +61,12 @@ bool read_pad(int player, PadMapState &state)
 }
 
 void init() {}
+
+void step_done()
+{
+	for (PressLatch &latch : g_latch)
+		latch.step();
+}
 
 PadState read(int player)
 {
@@ -45,6 +82,13 @@ PadState read(int player)
 	// The right stick and the triggers tilt what moves with the controller.
 	static std::once_flag bound;
 	std::call_once(bound, [] { motion::set_tilt_bound(true); });
+	if (player == 0 && gamepad_is_player_one()) {
+		// The Wii Remote's are logged by the runtime.
+		static std::atomic<uint32_t> before;
+		const uint32_t pressed = out.buttons & ~before.exchange(out.buttons);
+		if (pressed)
+			xsdk_log_write("[pad] gamepad press %08X", (unsigned)pressed);
+	}
 	const bool playing = !input_map::menu_navigation() && !course_menu_open();
 	if (playing) {
 		out.buttons &= ~(kZL | kZR);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -88,6 +89,8 @@ void read_blocks()
 {
 	sound_stream_host_thread();
 	std::FILE *file = nullptr;
+	constexpr uint32_t kSlowMs = 300, kSlowLoggedMost = 40;
+	uint32_t slow = 0;
 	std::unique_lock<std::mutex> lock(g_mutex);
 	for (;;) {
 		g_wanted.wait(lock, [] { return !g_queue.empty(); });
@@ -103,12 +106,16 @@ void read_blocks()
 		if (!file && (file = fopen(path.c_str(), "rb")))
 			setvbuf(file, nullptr, _IONBF, 0);
 		uint8_t *const to = g_cache + index * kBlock;
+		const auto began = std::chrono::steady_clock::now();
 		const size_t got = file && fseek(file, (long)(block * kBlock), SEEK_SET) == 0 ? fread(to, 1, kBlock, file) : 0;
 		// The archive's last block is short. A failed read plays as silence.
 		memset(to + got, 0, kBlock - got);
 		if (!got)
 			g_failed++;
 		g_read++;
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+		if (ms >= kSlowMs && slow++ < kSlowLoggedMost)
+			sound_stream_host_log("[x360] slow disk: a block of sounds took %u ms", (unsigned)ms);
 		lock.lock();
 		slot.state = READY;
 	}

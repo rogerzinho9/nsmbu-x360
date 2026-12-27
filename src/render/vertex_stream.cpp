@@ -377,7 +377,21 @@ bool copy_streams(const uint32_t *registers, const std::vector<VertexAttribute> 
 				if (!memory.words)
 					return false;
 				const volatile uint32_t *const from = (const volatile uint32_t *)mem::ptr(g_read_from[found->buffer] + (uint32_t)begin);
-				for (uint32_t i = 0; i < given / 4; i++)
+				uint32_t i = 0;
+				// The compiler does nothing for volatile words, and a large background has a million.
+				if (!((uintptr_t)from % 8 | (uintptr_t)memory.words % 8)) {
+					using Pair [[gnu::may_alias]] = uint64_t;
+					const volatile Pair *const pairs = (const volatile Pair *)from;
+					volatile Pair *const to = (volatile Pair *)memory.words;
+					for (; i + 8 <= given / 4; i += 8) {
+						const uint64_t a = pairs[i / 2], b = pairs[i / 2 + 1], c = pairs[i / 2 + 2], d = pairs[i / 2 + 3];
+						to[i / 2] = a;
+						to[i / 2 + 1] = b;
+						to[i / 2 + 2] = c;
+						to[i / 2 + 3] = d;
+					}
+				}
+				for (; i < given / 4; i++)
 					memory.words[i] = from[i];
 				for (uint32_t i = given / 4; i < wanted / 4; i++)
 					memory.words[i] = 0;
@@ -436,6 +450,11 @@ enum : uint32_t {
 	// A draw whose vertices are the same for this many frames after the first is taken to stay so. Each time they change
 	// after all, it takes twice as many: a copy that is kept is of no use then, and its room comes back only with the part's.
 	SAME_TIMES = 2,
+	// One this large is kept the first time, as each copy of a course's new background takes 100 ms: up to so much in so
+	// many frames, for those that turn out to be others in every frame.
+	LARGE_BYTES = 64 << 10,
+	LARGE_FRAMES = 120,
+	LARGE_MOST_BYTES = 6 << 20,
 	SAME_DOUBLES = 6,
 	// How often all of a kept draw's vertices are compared, and the words compared at every other draw.
 	FRAMES_PER_CHECK = 16,
@@ -507,6 +526,26 @@ uint64_t mix(uint64_t hash, uint64_t value)
 {
 	hash = (hash ^ value) * 0x9E3779B97F4A7C15ull;
 	return hash ^ hash >> 32;
+}
+
+// Whether a draw's vertices are kept the first time it is seen.
+bool large_first(const std::vector<Source> &sources, const Kept &kept)
+{
+	static uint64_t since;
+	static uint32_t taken;
+	uint32_t bytes = 0;
+	for (const Source &source : sources)
+		bytes += source.bytes;
+	if (bytes < LARGE_BYTES || kept.changed)
+		return false;
+	if (since + LARGE_FRAMES <= gpu_upload_frame()) {
+		since = gpu_upload_frame();
+		taken = 0;
+	}
+	if (taken + bytes > LARGE_MOST_BYTES)
+		return false;
+	taken += bytes;
+	return true;
 }
 
 uint64_t hash_sources(const std::vector<Source> &sources, bool all)
@@ -852,6 +891,11 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 	const bool waits = !fixed.empty() && kept.retry > frame;
 	if (waits && !streamed_quick())
 		return false;
+	bool later = false;
+	for (const Fixed &item : fixed)
+		later |= streamed_later(g_read_from[item.buffer] + item.begin, item.bytes);
+	if (later)
+		return false;
 	for (const Fixed &item : fixed) {
 		const uint32_t read = streamed_read(item.buffer, g_read_from[item.buffer] + item.begin, item.bytes);
 		if (!read)
@@ -864,7 +908,7 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 	kept.used = frame;
 	g_vertex_totals.copied++;
 	g_vertex_totals.from_file += !fixed.empty();
-	if (!waits && (kept.same >= SAME_TIMES << kept.changed || (!fixed.empty() && sources.empty()))) {
+	if (!waits && (kept.same >= SAME_TIMES << kept.changed || (!fixed.empty() && sources.empty()) || large_first(sources, kept))) {
 		// Emptying a part takes entries out of the table, but never this one, which is in none.
 		g_take = take_kept;
 		g_parts_taken = 0;

@@ -23,7 +23,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 SHADER_ALIGNMENT = 0x100
 GPU_ALIGNMENT = 0x2000
 # As in include/x360_streamed_data.h.
-GPU_BASE, STREAMED_MARK = 0x30000000, b"XFIX"
+GPU_BASE, STREAMED_MARK, GEOMETRY_MARK = 0x30000000, b"XFIX", b"WGEO"
 library = None
 
 
@@ -140,11 +140,29 @@ def models(data):
 
 
 def split_world(whole, gpu):
-    """A world's archive without its models' GPU data, which goes to the end of gpu."""
+    """A world's archive without its models' GPU data, which goes to the end of gpu: all vertices and indices first, so
+    that the port reads them in one go, then the textures. Also returns where those vertices and indices begin and end."""
     header, = struct.unpack(">H", whole[4:6])
     start, = struct.unpack(">I", whole[12:16])
     count, = struct.unpack(">H", whole[header + 6 : header + 8])
     table, out, places = bytearray(whole[:start]), bytearray(), []
+    moved = {}
+
+    def move(textures):
+        for i in range(count):
+            begin, end = struct.unpack(">2I", whole[header + 12 + 16 * i + 8 : header + 12 + 16 * i + 16])
+            data = whole[start + begin : start + end]
+            for _, kind, at, size in models(data) if data[:4] == b"FRES" else ():
+                # A texture's levels come right after its image, as the port reads both at once.
+                if (kind != "buffer") == textures and (i, kind, at) not in moved:
+                    gpu.extend(bytes(-len(gpu) % (GPU_ALIGNMENT if textures else 0x40)))
+                    moved[i, kind, at] = GPU_BASE + len(gpu)
+                    gpu.extend(data[at : at + size])
+
+    geometry = len(gpu)
+    move(False)
+    geometry_end = len(gpu)
+    move(True)
     for i in range(count):
         node = header + 12 + 16 * i
         begin, end = struct.unpack(">2I", whole[node + 8 : node + 16])
@@ -152,7 +170,7 @@ def split_world(whole, gpu):
         out += bytes(-(start + len(out)) % GPU_ALIGNMENT)
         if body[:4] == b"FRES":
             data = bytes(body)
-            parts, moved = models(data), {}
+            parts = models(data)
             cut = min(part[2] for part in parts)
             covered = cut
             for _, _, at, size in sorted(parts, key=lambda part: part[2]):
@@ -162,12 +180,7 @@ def split_world(whole, gpu):
             if data[covered:].strip(b"\0") or any(part[0] >= cut for part in parts):
                 raise ValueError("something else is after the GPU's data")
             for place, kind, at, size in parts:
-                # A texture's levels come right after its image, as the port reads both at once.
-                if (kind, at) not in moved:
-                    gpu += bytes(-len(gpu) % (GPU_ALIGNMENT if kind != "buffer" else 0x40))
-                    moved[kind, at] = GPU_BASE + len(gpu)
-                    gpu += data[at : at + size]
-                body[place : place + 4] = struct.pack(">I", moved[kind, at])
+                body[place : place + 4] = struct.pack(">I", moved[i, kind, at])
                 places.append(start + len(out) + place)
             del body[cut:]
             body[12:16] = struct.pack(">I", cut)
@@ -176,21 +189,25 @@ def split_world(whole, gpu):
     out += bytes(-(start + len(out)) % 4)
     out += struct.pack(">%dI" % len(places), *places) + struct.pack(">I", len(places)) + STREAMED_MARK
     table[8:12] = struct.pack(">I", start + len(out))
-    return bytes(table) + bytes(out)
+    return bytes(table) + bytes(out), geometry, geometry_end
 
 
 def split_worlds(content, output):
-    folder, gpu, before, after = pathlib.Path("Common/course_select"), bytearray(), 0, 0
+    # The file starts with a list of where each world's vertices and indices are in it.
+    folder, gpu, before, after = pathlib.Path("Common/course_select"), bytearray(GPU_ALIGNMENT), 0, 0
+    geometry = []
     (output / folder).mkdir(parents=True, exist_ok=True)
     for path in sorted((content / folder).glob("CS_W[0-9]*.szs")):
         data = path.read_bytes()
         whole = unpack(data)
         try:
-            new = split_world(whole, gpu)
+            new, *part = split_world(whole, gpu)
+            geometry.append(part)
         except ValueError as error:
             sys.exit("shrink_assets: %s: %s" % (path, error))
         (output / folder / path.name).write_bytes(pack(new, struct.unpack(">I", data[8:12])[0]))
         before, after = before + len(whole), after + len(new)
+    struct.pack_into(">4sI%dI" % (2 * len(geometry)), gpu, 0, GEOMETRY_MARK, len(geometry), *sum(geometry, []))
     (output / folder / "worlds.gpu").write_bytes(gpu)
     print("shrink_assets: the worlds, %d KB, are %d KB and a file of %d KB" % (before >> 10, after >> 10, len(gpu) >> 10))
 

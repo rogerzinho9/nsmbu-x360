@@ -1,6 +1,7 @@
 // What the runtime asks of its PC parts (settings overlay, window, text entry, crash reports), answered for a console
 // that has none of them. Nothing the game itself calls belongs here.
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -43,7 +44,14 @@ bool get(const char *name, std::string &value)
 		return false;
 	// The Wii U's numbers, as the game asks for them, by XGetLanguage's. The Wii U has no Polish.
 	static const uint8_t languages[] = { 1, 1, 0, 3, 2, 5, 4, 7, 11, 9, 6, 1, 10 };
-	const uint32_t console = xsdk_system_language();
+	uint32_t console = xsdk_system_language();
+	// For X360 Mobile, whose console is an English one: a file beside the .xex with another of XGetLanguage's numbers.
+	if (FILE *const file = fopen("game:\\language.txt", "r")) {
+		unsigned other;
+		if (fscanf(file, "%u", &other) == 1)
+			console = other;
+		fclose(file);
+	}
 	value = std::to_string(console < sizeof languages ? languages[console] : 1);
 	LOG("[x360] the console's language is %u, the game's %s", (unsigned)console, value.c_str());
 	return true;

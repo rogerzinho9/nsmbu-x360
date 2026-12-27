@@ -44,6 +44,11 @@ void targets_store(RenderSurface *) {}
 uint32_t streamed_read(uint32_t, uint32_t, uint32_t) { return 0x1000; }
 bool streamed_ready(uint32_t, uint32_t) { return g_ready; }
 void streamed_done() {}
+// The map has been there for a while, and what draws need comes once this is set.
+bool g_come = true;
+bool streamed_opening() { return false; }
+bool streamed_later(uint32_t, uint32_t) { return !g_come; }
+void streamed_prepare() {}
 // Just enough of the registers: this test's words 0 and 1 are the sizes.
 bool latte_texture_info(const uint32_t words[7], LatteTextureInfo &info)
 {
@@ -145,6 +150,34 @@ int main()
 	check("the map is gone", g_freed == COUNT && g_textures.empty());
 	frames(60, true, false);
 	check("the next visit has them again", g_creates == 2 * COUNT);
+	// One whose part of the file isn't here is left for later, and made once it is.
+	frames(MAP_GONE_FRAMES + 2 * FRAMES_PER_SWEEP, false, false);
+	g_free_mb = 20;
+	const uint32_t before = g_creates;
+	texture_cache_took_later();
+	g_come = false;
+	draw(1);
+	check("it isn't made", g_creates == before && texture_cache_took_later() && !texture_cache_took_later());
+	check("the map is drawn", texture_cache_map_drawn());
+	g_frame++;
+	g_come = true;
+	draw(1);
+	check("it is made", g_creates == before + 1 && !texture_cache_took_later());
+	// A frame that made them for long enough leaves the rest.
+	g_making_us = MAKING_MOST_US;
+	draw(2);
+	check("the next frame's", g_creates == before + 1 && texture_cache_took_later());
+	g_frame++;
+	draw(2);
+	check("made then", g_creates == before + 2);
+	// The next visit makes those drawn before at once, though there is little memory for others: all, by now.
+	frames(MAP_GONE_FRAMES + 2 * FRAMES_PER_SWEEP, false, false);
+	g_map_were_drawn = { g_order[0], g_order[1] };
+	g_making_us = 0;
+	g_free_mb = DRAWN_SPARE_MB;
+	const uint32_t visit = g_creates;
+	frames(60, true, false);
+	check("only what was drawn before", g_creates - visit >= 2 && g_creates - visit <= 3);
 	puts(good ? "PASS" : "FAIL");
 	return !good;
 }

@@ -1,9 +1,12 @@
 #include "texture_cache.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "core/runtime.h"
@@ -35,8 +38,11 @@ constexpr uint32_t STREAMED_LARGE = 1024, GUEST_SWIZZLE_BITS = 0x700;
 // In frames: how long after its last texture was drawn the map is taken to be gone. Till then what it drew once stays, unless
 // memory is short.
 constexpr uint32_t MAP_GONE_FRAMES = 300;
-// Free memory that is left alone when the map's textures are made ahead: the castle's 9 MB, and then all the others.
-constexpr uint32_t CASTLE_SPARE_MB = 28, OTHERS_SPARE_MB = 44;
+// Free memory that is left alone when the map's textures are made ahead: those the game has drawn before, in an earlier
+// visit; then the castle's 9 MB; and then all the others.
+constexpr uint32_t DRAWN_SPARE_MB = 20, CASTLE_SPARE_MB = 28, OTHERS_SPARE_MB = 44;
+// How long a frame makes the map's textures for once the map is there; those left are made in the next ones.
+constexpr uint64_t MAKING_MOST_US = 20000;
 constexpr uint32_t STAND_IN_SIZE = 4, SOLIDS_MOST = 64;
 
 struct Cached {
@@ -64,6 +70,10 @@ struct InfoHash {
 std::unordered_map<LatteTextureInfo, Cached, InfoHash> g_textures;
 // The last frame that drew a texture of the map's.
 uint64_t g_map_drawn;
+// Whether one was drawn since texture_cache_map_drawn was last asked.
+bool g_map_seen;
+// All that were drawn so far, by address.
+std::unordered_set<uint32_t> g_map_were_drawn;
 uint32_t g_made, g_ahead_made, g_ahead_drawn;
 
 bool map_there() { return g_map_drawn && g_map_drawn + MAP_GONE_FRAMES > gpu_upload_frame(); }
@@ -272,8 +282,32 @@ FilePart file_part(const LatteTextureInfo &info)
 		base_bytes(whole) * (first ? 1 : 2) + STREAMED_ALIGNMENT };
 }
 
+// Whether what is drawn with one of the map's textures waits for a later frame: the file's part isn't here yet, or this
+// frame made enough of them.
+uint64_t g_making_frame, g_making_us;
+bool g_took_later;
+bool make_later(const LatteTextureInfo &info)
+{
+	if (!streamed(info.address) || streamed_opening())
+		return false;
+	const FilePart part = file_part(info);
+	return streamed_later(part.address, part.bytes) || (g_making_frame == gpu_upload_frame() && g_making_us >= MAKING_MOST_US);
+}
+
+struct MakingTimer {
+	std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+	~MakingTimer()
+	{
+		if (g_making_frame != gpu_upload_frame())
+			g_making_us = 0;
+		g_making_frame = gpu_upload_frame();
+		g_making_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
+	}
+};
+
 bool make(const LatteTextureInfo &info, Cached &cached)
 {
+	const MakingTimer timer;
 	g_made++;
 	const uint8_t *guest = (const uint8_t *)mem::ptr(0);
 	uint32_t first = 0;
@@ -322,8 +356,10 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 	if (known.changes == changes() && known.dimension == dimension && !memcmp(known.words, words, sizeof known.words) &&
 		(known.fixed || (known.frame == frame && !written(*known.cached)))) {
 		known.cached->used = frame;
-		if (streamed(known.cached->address))
+		if (streamed(known.cached->address)) {
 			g_map_drawn = frame;
+			g_map_seen = true;
+		}
 		return known.texture;
 	}
 	LatteTextureInfo info;
@@ -379,6 +415,7 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 		// Its block was freed, and something else is there now.
 		g_retired.emplace_back(old->second.texture, gpu_upload_frame());
 		g_textures.erase(old);
+		old = g_textures.end();
 		g_changes++;
 	}
 	if (info.address < X360_LOW_HEAPS_BASE && !guest_memory_has(info.address, base_bytes(info))) {
@@ -394,10 +431,18 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 				info.format, info.tile_mode);
 		return stand_in(dimension);
 	}
+	if (streamed(info.address)) {
+		g_map_drawn = frame;
+		g_map_seen = true;
+		if ((old == g_textures.end() || (!old->second.made && old->second.retry && old->second.retry <= frame)) && make_later(info)) {
+			g_took_later = true;
+			return stand_in(dimension);
+		}
+	}
 	const auto [found, fresh] = g_textures.try_emplace(info);
 	Cached &cached = found->second;
-	if (streamed(info.address))
-		g_map_drawn = frame;
+	if (streamed(info.address) && (fresh || cached.ahead))
+		g_map_were_drawn.insert(info.address);
 	g_ahead_drawn += !fresh && cached.ahead;
 	cached.ahead = false;
 	if (fresh) {
@@ -438,6 +483,8 @@ std::mutex g_map_mutex;
 // The castle's first.
 std::vector<MapTexture> g_map_textures;
 size_t g_map_next;
+// Which are gone through now: those drawn before, the castle's, all.
+enum MapPass { WERE_DRAWN, CASTLES, ALL, PASSES } g_map_pass;
 
 // The registers the game names a texture of a .bfres's with, as GX2SetPixelTexture makes them; false until it has them.
 bool map_texture_info(uint32_t place, LatteTextureInfo &info)
@@ -473,6 +520,7 @@ void map_texture_found(uint32_t texture, bool first)
 	const auto end = std::find_if(g_map_textures.begin(), g_map_textures.end(), [](const MapTexture &item) { return !item.castle; });
 	g_map_textures.insert(first ? end : g_map_textures.end(), { texture, first });
 	g_map_next = 0;
+	g_map_pass = WERE_DRAWN;
 }
 
 void map_textures_step()
@@ -485,10 +533,11 @@ void map_textures_step()
 	const std::lock_guard<std::mutex> lock(g_map_mutex);
 	if (!map_there()) {
 		g_map_next = 0;
+		g_map_pass = WERE_DRAWN;
 		return;
 	}
 	// A frame that made some of its own had enough to do.
-	if (busy || g_map_next >= g_map_textures.size())
+	if (busy || g_map_pass == PASSES)
 		return;
 	constexpr uint32_t FRAMES_PER_LOOK = 8;
 	if (looked + FRAMES_PER_LOOK <= frame || looked > frame) {
@@ -496,14 +545,21 @@ void map_textures_step()
 		free_mb = guest_memory_free_mb();
 	}
 	// Those that are there already take no time.
-	while (g_map_next < g_map_textures.size()) {
+	for (;;) {
+		if (g_map_next >= g_map_textures.size()) {
+			g_map_next = 0;
+			g_map_pass = (MapPass)(g_map_pass + 1);
+			if (g_map_pass == PASSES)
+				return;
+		}
 		const MapTexture item = g_map_textures[g_map_next];
 		LatteTextureInfo info;
-		if (!map_texture_info(item.place, info) || g_textures.contains(info)) {
+		if ((g_map_pass == CASTLES && !item.castle) || !map_texture_info(item.place, info) ||
+			(g_map_pass == WERE_DRAWN && !g_map_were_drawn.contains(info.address)) || g_textures.contains(info)) {
 			g_map_next++;
 			continue;
 		}
-		if (free_mb < (item.castle ? CASTLE_SPARE_MB : OTHERS_SPARE_MB))
+		if (free_mb < (g_map_pass == WERE_DRAWN ? DRAWN_SPARE_MB : g_map_pass == CASTLES ? CASTLE_SPARE_MB : OTHERS_SPARE_MB))
 			return;
 		const FilePart part = file_part(info);
 		if (!streamed_ready(part.address, part.bytes))
@@ -522,6 +578,10 @@ void map_textures_step()
 		return;
 	}
 }
+
+bool texture_cache_took_later() { return std::exchange(g_took_later, false); }
+bool texture_cache_map_drawn() { return std::exchange(g_map_seen, false); }
+void map_prepare(void) { streamed_prepare(); }
 
 void texture_cache_make_room() { free_unused(GPU_UPLOAD_FRAMES + 1); }
 

@@ -120,6 +120,9 @@ teste fica em `nsmbu.log`, ao lado do `.xex`.
 3. No app, adicione a pasta e, em Opções de jogo, mude `enable_early_precompilation` para `false`. Com ela ligada, o app
    traduz as 84 mil funções na abertura, e o Android o encerra por falta de memória.
 
+O app se apresenta como um console em inglês. Um `language.txt` ao lado do `.xex` com o número do idioma (`9` é português)
+vale no lugar dele.
+
 Antes de mover ou apagar a pasta, remova o jogo da lista do app: com a pasta ausente, o app fecha ao abrir.
 
 ## Pastas

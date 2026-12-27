@@ -238,6 +238,8 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 	const bool waits = fixed && kept.retry > frame;
 	if (waits && !streamed_quick())
 		return false;
+	if (fixed && streamed_later(address, bytes))
+		return false;
 	const uint32_t from = fixed ? streamed_read(STREAMED_INDICES, address, bytes) : address;
 	const bool read = from && make_indices(registers, primitive, count, type, from, indices);
 	streamed_done();
@@ -677,7 +679,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	debug_stage(STAGE_SHADERS);
 	static Indices indices;
 	if (!find_indices(registers, primitive, count, index_type, index_address, indices)) {
-		g_totals.odd_primitive++;
+		g_totals.odd_primitive += !streamed_took_later();
 		return;
 	}
 	if (!indices.count)
@@ -693,6 +695,11 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	// These may leave eDRAM, so the targets come after.
 	find_textures(registers, *pixel, textures);
 	find_textures(registers, *vertex, textures);
+	// What isn't here yet isn't drawn, rather than drawn wrong or the picture stopped for it.
+	if (texture_cache_took_later()) {
+		streamed_took_later();
+		return;
+	}
 	debug_stage(STAGE_TEXTURES);
 	const uint64_t kind = recipe_kind(registers, *pixel, *vertex, textures, count);
 	RenderSurface *const kept = kind ? targets_color(registers, 0) : nullptr;
@@ -762,7 +769,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	const VertexStreams *made = nullptr;
 	if (!vertex_streams_make(registers, attributes, vertex->facts.inputs, { indices.first + base_vertex, indices.count }, drawn,
 			made)) {
-		g_totals.no_room++;
+		g_totals.no_room += !streamed_took_later();
 		return;
 	}
 	const VertexStreams &streams = *made;

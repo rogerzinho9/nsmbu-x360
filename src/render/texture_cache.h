@@ -22,6 +22,11 @@ uint64_t texture_cache_sample(uint32_t address, uint32_t bytes);
 // A texture of what the game's memory has there, for the draws of this frame.
 bool texture_cache_load(const LatteTextureInfo &info, XsdkTexture &texture);
 
+// Whether a texture of the world map's was left for a later frame since the last call: what is drawn with it waits too.
+bool texture_cache_took_later();
+// Whether any of the world map's was drawn since the last call.
+bool texture_cache_map_drawn();
+
 // Frees what no draw has read for a while, sooner if memory is short. Between frames, also in those that draw nothing.
 void texture_cache_trim(bool memory_short);
 // Frees all that this frame hasn't drawn and can be made again. Only once the GPU is done with what it was given.

@@ -46,10 +46,14 @@ int main(int count, char **arguments)
 	std::vector<uint32_t> words(WORDS + (1 << 18));
 	for (uint32_t i = 0; i < WORDS; i++)
 		words[i] = i * 2654435761u + 1;
+	// Where two worlds' vertices are.
+	const uint32_t head[] = { X360_STREAMED_GEOMETRY_MARK, 2, 8192, 5 << 20, 13 << 20, (17 << 20) + 5 };
+	std::copy(std::begin(head), std::end(head), words.begin());
 	FILE *const file = fopen(g_name, "wb");
 	fwrite(words.data(), 4, WORDS, file);
 	fclose(file);
 	bool good = true;
+	uint32_t left = 0, frames_left = 0;
 	uint32_t near = 0, came = 0, asked = 0;
 	// Another thread is short of memory at any time.
 	std::thread([] {
@@ -60,7 +64,7 @@ int main(int count, char **arguments)
 	}).detach();
 	for (uint32_t round = 0; round < 60000; round++) {
 		if (round % 8 == 0)
-			streamed_end_frame(round % 20000 == 10000);
+			streamed_end_frame(round % 20000 == 10000, round / 1000 % 3);
 		// The memory may be less, or none.
 		g_most = round < 20000 ? 16 << 20 : round < 40000 ? 2 << 20 : 0;
 		if (round % 3000 == 0)
@@ -80,14 +84,33 @@ int main(int count, char **arguments)
 			came += ready;
 			asked += round < 40000;
 		}
+		// The map comes and goes: what its last visit read is read again. Something left for later comes, or is waited for.
+		if (round % 1000 == 990)
+			streamed_prepare();
+		if (round % 50 == 7) {
+			const uint32_t later = X360_STREAMED_BASE + next() % (WORDS - 60000) * 4;
+			uint32_t frames = 0;
+			for (; frames < 100 && streamed_later(later, 200000); frames++) {
+				streamed_end_frame(false, true);
+				std::this_thread::sleep_for(std::chrono::microseconds(100));
+			}
+			good &= frames < 100;
+			left += frames > 0;
+			frames_left += frames;
+			if (streamed_took_later() != (frames > 0))
+				good = false;
+		}
 		const uint32_t place = streamed_read(slot, X360_STREAMED_BASE + first * 4, bytes);
 		const uint8_t *const read = (const uint8_t *)g_slots[slot].data();
-		good &= place && !memcmp(read, &words[first], bytes);
+		// 0 is a failure, but also the low half of some addresses here.
+		good &= place == (uint32_t)(uintptr_t)read && !memcmp(read, &words[first], bytes);
 		streamed_done();
 	}
 	streamed_log_use();
 	printf("%u of %u came before their use\n", came, asked);
 	good &= came > asked / 2;
+	printf("%u left for later, %.1f frames each\n", left, (double)frames_left / left);
+	good &= left > 0;
 	remove(g_name);
 	puts(good ? "PASS" : "FAIL");
 	fflush(stdout);
