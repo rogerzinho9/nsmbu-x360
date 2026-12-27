@@ -46,7 +46,8 @@ abertura. Os ícones do controle dentro do jogo ficam nos arquivos do jogo, que 
 
 Ao [port de New Super Mario Bros. Wii para o Xbox 360](https://github.com/Matherzinho/NSMBW---Xbox-360-Port), de
 Matherzinho (GPL-3.0). Ele foi a referência para tirar deste jogo o que era do Wii U, a escolha de controle, os avisos e os
-ícones do Wii Remote e do GamePad, e para pôr no lugar os botões e os desenhos do controle do 360.
+ícones do Wii Remote e do GamePad, e para pôr no lugar os botões e os desenhos do controle do 360. A vibração
+também segue a dele.
 
 ## Painel de depuração
 
@@ -117,6 +118,7 @@ resto é o código-fonte dos shaders, que o jogo carrega e não usa.
 | PC | `tests/host/file_reads_test.cpp PASTA` | o que foi lido adiantado é o que está no arquivo; os arquivos são criados em PASTA |
 | PC | `tests/host/content_index_test.cpp PASTA` | o índice das pastas responde o mesmo que o disco |
 | PC | `tests/host/text_run_test.cpp` | medir um texto por palavras dá o mesmo que byte a byte |
+| PC | `tests/host/rumble_hold_test.cpp` | a vibração liga, continua e para quando o jogo pede |
 | PC | `tests/host/yaz0_test.c` | o descompactador nativo faz o mesmo que o do jogo, onde quer que o arquivo seja cortado |
 | PC | `tests/host/shader_pack_test.cpp LISTA PACOTE` | o pacote de shaders dá o mesmo que traduzir cada um na hora; compile como diz o começo do teste |
 | PC | `tests/host/dxt5_test.cpp` | o erro da compressão das fontes é pequeno |

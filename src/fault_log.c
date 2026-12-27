@@ -128,6 +128,10 @@ static int32_t handler(uint32_t pointers)
 			(unsigned)context->gpr[i + 7]);
 	log_callers((uint32_t)context->gpr[1]);
 	xsdk_log_write("fault: %u put right before it", (unsigned)repaired);
+	// A controller would go on shaking.
+	const INPUT_VIBRATION still = { 0, 0 };
+	for (uint32_t player = 0; player < 4; player++)
+		(void)XamInputSetState(player, 0, &still);
 	XamLoaderTerminateTitle();
 	return CONTINUE_SEARCH;
 }

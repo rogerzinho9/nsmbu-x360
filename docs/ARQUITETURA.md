@@ -81,6 +81,10 @@ ser apagado: o jogo o refaz.
 **O controle é lido a cada 8 ms, fora do passo do jogo** (`input_x360.cpp`). Um toque mais curto que um quadro lento fica
 guardado até o próximo passo.
 
+**A vibração segue o port do New Super Mario Bros. Wii** (`rumble_hold.h`). O jogo liga e desliga o motor do Wii Remote a cada
+quadro ou dois, e os motores do 360, mais pesados, não chegam a girar em 16 ms. Cada "liga" os mantém girando por 150 ms, com a
+força que aquele port usa. Eles param quando o jogo sai ou fecha com erro.
+
 **A cena é desenhada em 1024x576**, para caber na eDRAM de uma vez, e os blocos comuns a todas as fases em 1024x256. O desfoque do fundo, o FXAA e a
 imagem do GamePad não são feitos.
 
