@@ -12,6 +12,9 @@ segundo plano, só foi visto no X360 Mobile.
 | ![Tela de título](docs/capturas/titulo.jpg) | ![Primeira fase](docs/capturas/fase.jpg) |
 | ![Mapa do primeiro mundo](docs/capturas/mapa.jpg) | ![Navios do Bowser no castelo da Peach](docs/capturas/castelo.jpg) |
 | ![Boom Boom na torre](docs/capturas/torre.jpg) | ![Castelo do primeiro mundo, com o deserto ao fundo](docs/capturas/mundos.jpg) |
+| ![Mario pula sobre um Goomba](docs/capturas/jogo-goomba.jpg) | ![Mario pega moedas no ar](docs/capturas/jogo-moedas.jpg) |
+| ![Mario diante de um Koopa, com uma moeda estrela ao alto](docs/capturas/jogo-koopa.jpg) | ![Mario corre na ponte sobre as plantas piranha](docs/capturas/jogo-ponte.jpg) |
+| ![Mario salta para os canos verdes](docs/capturas/jogo-canos.jpg) | ![Mario na neve, diante de uma estrela gigante](docs/capturas/jogo-neve.jpg) |
 
 Capturas feitas no X360 Mobile. Os textos em português do Brasil são uma tradução à parte, que não vem neste repositório.
 
