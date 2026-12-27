@@ -111,6 +111,18 @@ int main(int count, char **arguments)
 	good &= came > asked / 2;
 	printf("%u left for later, %.1f frames each\n", left, (double)frames_left / left);
 	good &= left > 0;
+	// What the map starts with is there for the next time, and only for the same file.
+	std::bitset<FILE_BLOCKS_MOST> first, other;
+	{
+		const std::unique_lock<std::mutex> lock(g_mutex);
+		const bool kept = first_file("rb", first) && first.any() && first_file("wb", other) && first_file("rb", first) && first.none();
+		g_file_blocks++;
+		const bool refused = !first_file("rb", first);
+		g_file_blocks--;
+		printf("what it starts with: %s, %s\n", kept ? "kept" : "LOST", refused ? "not another file's" : "ANOTHER FILE'S");
+		good &= kept && refused;
+	}
+	remove((std::string(g_name) + ".first").c_str());
 	remove(g_name);
 	puts(good ? "PASS" : "FAIL");
 	fflush(stdout);

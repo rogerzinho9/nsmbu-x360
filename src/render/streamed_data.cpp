@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -75,7 +76,7 @@ uint32_t g_shown, g_absent;
 // The blocks its first frames asked for, and those of the last visit that are read ahead of this one.
 std::bitset<FILE_BLOCKS_MOST> g_first;
 std::vector<uint32_t> g_again;
-bool g_prepared;
+bool g_prepared, g_first_to_write;
 // Frames in a row that left something for later.
 uint32_t g_later_frames;
 bool g_later_now, g_took_later;
@@ -212,6 +213,27 @@ bool next_block(uint32_t &number, Block *&to, bool &urgent)
 	return false;
 }
 
+// The blocks a map starts with are kept beside its file, so that the first visit after the title is started has them too:
+// the count of the file's blocks, then a bit for each.
+bool first_file(const char *mode, std::bitset<FILE_BLOCKS_MOST> &first)
+{
+	uint32_t words[1 + FILE_BLOCKS_MOST / 32] = { g_file_blocks };
+	FILE *const file = fopen((std::string(streamed_host_file()) + ".first").c_str(), mode);
+	if (!file)
+		return false;
+	bool good;
+	if (*mode == 'w') {
+		for (uint32_t i = 0; i < FILE_BLOCKS_MOST; i++)
+			words[1 + i / 32] |= (uint32_t)first.test(i) << i % 32;
+		good = fwrite(words, sizeof words, 1, file) == 1;
+	} else {
+		good = fread(words, sizeof words, 1, file) == 1 && words[0] == g_file_blocks;
+		for (uint32_t i = 0; good && i < FILE_BLOCKS_MOST; i++)
+			first.set(i, words[1 + i / 32] >> i % 32 & 1);
+	}
+	return !fclose(file) && good;
+}
+
 void read_blocks()
 {
 	streamed_host_thread();
@@ -221,6 +243,14 @@ void read_blocks()
 		Block *to;
 		bool urgent;
 		if (!next_block(number, to, urgent)) {
+			if (std::exchange(g_first_to_write, false)) {
+				std::bitset<FILE_BLOCKS_MOST> first = g_first, before;
+				lock.unlock();
+				if (!first_file("rb", before) || before != first)
+					first_file("wb", first);
+				lock.lock();
+				continue;
+			}
 			g_changed.wait(lock);
 			continue;
 		}
@@ -295,6 +325,7 @@ bool open()
 			g_worlds[g_world_count] = { begin / BLOCK_BYTES, std::min((end + BLOCK_BYTES - 1) / BLOCK_BYTES, g_file_blocks) };
 		}
 	clearerr(g_file);
+	first_file("rb", g_first);
 	g_ahead_file = fopen(streamed_host_file(), "rb");
 	setvbuf(g_file, nullptr, _IONBF, 0);
 	if (g_ahead_file) {
@@ -504,7 +535,10 @@ void streamed_end_frame(bool memory_short, bool map_drawn)
 	std::unique_lock<std::mutex> lock(g_mutex);
 	g_frame++;
 	if (map_drawn) {
-		g_shown++;
+		if (++g_shown == FIRST_FRAMES) {
+			g_first_to_write = true;
+			g_changed.notify_all();
+		}
 		g_absent = 0;
 		g_prepared = false;
 	} else if (++g_absent == GONE_FRAMES) {
