@@ -82,6 +82,8 @@ DXT5 ao carregar (`dxt5.cpp`), e da fonte do texto só ficam as folhas com letra
 
 **Uma textura não fica duas vezes na memória.** Depois de alguns quadros de uso, a cópia do jogo de uma textura comprimida
 devolve a memória e só a da GPU fica (`texture_cache.cpp`, `guest_memory_take`).
+Se uma alocação falha, isso é feito na hora. O primeiro quadro de uma cena é o de maior aperto: por isso os alvos da cena
+anterior saem antes de os novos serem feitos (`targets_get`), 6 MB entre o mapa e uma fase.
 
 **Os mundos do mapa são lidos do disco.** O mapa mantém os nove mundos carregados, 130 MB. `shrink_assets.py` separa os dados
 da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x40000000 são nomes para os bytes desse arquivo
@@ -93,7 +95,13 @@ ser apagado: o jogo o refaz.
 Enquanto o mapa carrega, o renderizador não tem quase nada a fazer. `map_textures_step` usa esse tempo para fazer as texturas
 com que a última visita começou, que antes paravam o primeiro quadro por mais de um segundo.
 O disco escreve num bloco à parte (`g_landing`), copiado depois. A cópia de um bloco pede à memória linhas à frente, já do
-bloco seguinte, e uma pedida enquanto o disco o escrevia podia ficar no cache da CPU com o que havia antes.
+bloco seguinte, e uma pedida enquanto o disco o escrevia podia ficar no cache da CPU com o que havia antes. Depois de cada
+leitura o cache desse trecho é limpo, e cada bloco é conferido com a soma de `worlds.gpu.sum`, que `shrink_assets.py` faz:
+um bloco errado é lido de novo e vai para o log. Sem esse arquivo, nada é conferido.
+
+**A chave dos vértices guardados** (`vertex_streams_make`) leva o primeiro vértice e a quantidade numa palavra só. Misturados
+um depois do outro, 250 vértices a partir do 62 e 246 a partir do 50 tinham a mesma chave, e uma peça do mapa era desenhada
+com os vértices de outra. Vértices do arquivo não têm conteúdo para comparar: só a chave os separa.
 
 **Páginas mudam de dono com o cache limpo.** A CPU escreve na memória da GPU sem passar pelo cache. Antes de uma página da
 MEM2 ser devolvida, `x360_flush_cache` escreve o que o cache ainda tinha dela, para não cair por cima do que vier depois.

@@ -35,6 +35,7 @@ constexpr uint32_t PAUSE_MS = 2;
 constexpr uint32_t OPENING_FRAMES = 20, FIRST_FRAMES = 90, LATER_MOST = 45;
 // A read that takes this long is logged, the first many of them.
 constexpr uint32_t SLOW_MS = 300, SLOW_LOGGED_MOST = 40;
+constexpr uint32_t SUM_STEP = 0x9E3779B1, TRIES_MOST = 4, WRONG_LOGGED_MOST = 40;
 
 enum State : uint8_t { EMPTY, LOADING, READY };
 struct Block {
@@ -89,6 +90,9 @@ bool g_prepared, g_first_to_write;
 uint32_t g_later_frames;
 bool g_later_now, g_took_later;
 std::atomic<uint32_t> g_later;
+// A sum of each block, made on the PC with the file; none without that file. Read once, before anything else reads.
+std::vector<uint32_t> g_sums;
+std::atomic<uint32_t> g_wrong;
 
 Block *find(uint32_t number)
 {
@@ -116,6 +120,28 @@ uint8_t *bytes_of(const Block &block) { return g_memory + (&block - g_blocks) * 
 
 bool fresh(const Block &block) { return block.state == LOADING || (block.state == READY && g_frame - block.used < OLD_FRAMES); }
 
+// As tools/shrink_assets.py's sums(): of whole blocks, past the file's end of zeros.
+uint32_t sum_of(const uint8_t *from)
+{
+	const uint32_t *const words = (const uint32_t *)from;
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < BLOCK_BYTES / 4; i += 4) {
+		if (i % (X360_CACHE_LINE / 4) == 0 && i + (X360_AHEAD_BYTES + X360_CACHE_LINE) / 4 <= BLOCK_BYTES / 4)
+			x360_prefetch(&words[i + X360_AHEAD_BYTES / 4]);
+		sum = (((sum * SUM_STEP + words[i]) * SUM_STEP + words[i + 1]) * SUM_STEP + words[i + 2]) * SUM_STEP + words[i + 3];
+	}
+	return sum;
+}
+
+// The first of these blocks that isn't what the file has, or count.
+uint32_t first_wrong(const uint8_t *from, uint32_t number, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++)
+		if (number + i < g_sums.size() && sum_of(from + i * BLOCK_BYTES) != g_sums[number + i])
+			return i;
+	return count;
+}
+
 // Reads blocks that follow each other into places that do, with the lock let go of meanwhile. What the file doesn't have is
 // zero.
 bool load(std::unique_lock<std::mutex> &lock, FILE *file, Block *blocks, uint32_t number, uint32_t count)
@@ -128,15 +154,32 @@ bool load(std::unique_lock<std::mutex> &lock, FILE *file, Block *blocks, uint32_
 	uint8_t *const landing = g_landing ? g_landing : to;
 	lock.unlock();
 	const auto began = std::chrono::steady_clock::now();
-	const bool found = !fseek(file, (long)offset, SEEK_SET);
-	const size_t read = found ? fread(landing, 1, bytes, file) : 0;
-	// Less than the file has is a failure too, whatever the disk says of it: zeros would be drawn as vertices.
-	const bool good = found && read >= std::min<uint64_t>(bytes, left);
-	clearerr(file);
-	if (good && landing != to)
-		memcpy(to, landing, read);
-	if (good)
-		memset(to + read, 0, bytes - read);
+	size_t read = 0;
+	bool good = false;
+	for (uint32_t tries = 0; !good && tries < TRIES_MOST; tries++) {
+		const bool found = !fseek(file, (long)offset, SEEK_SET);
+		read = found ? fread(landing, 1, bytes, file) : 0;
+		// Less than the file has is a failure too, whatever the disk says of it: zeros would be drawn as vertices.
+		good = found && read >= std::min<uint64_t>(bytes, left);
+		clearerr(file);
+		if (!good)
+			break;
+		// The disk writes past the CPU's cache, which may still have lines of what was read here before.
+		x360_flush_cache(landing, bytes);
+		memset(landing + read, 0, bytes - read);
+		const uint32_t wrong = first_wrong(landing, number, count);
+		if (landing != to)
+			memcpy(to, landing, bytes);
+		if (wrong == count && (landing == to || first_wrong(to, number, count) == count))
+			break;
+		static std::atomic<uint32_t> logged;
+		g_wrong++;
+		// If it is always so, the sums are of another file.
+		good = tries + 1 == TRIES_MOST;
+		if (logged++ < WRONG_LOGGED_MOST)
+			streamed_host_log("[x360] world map: block %u of %u+%u isn't the file's (%s), try %u", (unsigned)(wrong == count ? number : number + wrong),
+				(unsigned)number, (unsigned)count, wrong == count ? "its copy" : "as read", (unsigned)(tries + 1));
+	}
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
 	static std::atomic<uint32_t> logged;
 	if (ms >= SLOW_MS && logged++ < SLOW_LOGGED_MOST)
@@ -327,8 +370,10 @@ void free_blocks(std::unique_lock<std::mutex> &lock)
 	x360_flush_cache(g_memory, g_block_count * BLOCK_BYTES);
 	streamed_host_free(g_memory);
 	g_memory = nullptr;
-	if (g_landing)
+	if (g_landing) {
+		x360_flush_cache(g_landing, BLOCKS_AT_ONCE * BLOCK_BYTES);
 		streamed_host_free(g_landing);
+	}
 	g_landing = nullptr;
 	g_block_count = 0;
 	g_urgent.clear();
@@ -356,6 +401,16 @@ bool open()
 			g_worlds[g_world_count] = { begin / BLOCK_BYTES, std::min((end + BLOCK_BYTES - 1) / BLOCK_BYTES, g_file_blocks) };
 		}
 	clearerr(g_file);
+	if (FILE *const sums = fopen((std::string(streamed_host_file()) + ".sum").c_str(), "rb")) {
+		uint32_t count = 0;
+		if (fread(&count, sizeof count, 1, sums) == 1 && count == g_file_blocks) {
+			g_sums.resize(count);
+			if (fread(g_sums.data(), sizeof g_sums[0], count, sums) != count)
+				g_sums.clear();
+		}
+		fclose(sums);
+	}
+	streamed_host_log("[x360] world map: %u blocks, %u with a sum", (unsigned)g_file_blocks, (unsigned)g_sums.size());
 	first_file("rb", g_first, g_first_textures);
 	g_ahead_file = fopen(streamed_host_file(), "rb");
 	setvbuf(g_file, nullptr, _IONBF, 0);
@@ -440,9 +495,13 @@ uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes)
 		lock.unlock();
 		if (fseek(g_file, (long)offset, SEEK_SET))
 			return 0;
-		g_reads++;
-		g_bytes += (uint32_t)fread(to, 1, bytes, g_file);
+		const uint32_t read = (uint32_t)fread(to, 1, bytes, g_file);
 		clearerr(g_file);
+		x360_flush_cache(to, bytes);
+		g_reads++;
+		g_bytes += read;
+		if (read < std::min<uint64_t>(bytes, g_file_bytes > offset ? g_file_bytes - offset : 0))
+			return 0;
 		return (uint32_t)(uintptr_t)to;
 	}
 	g_waiting++;
@@ -623,6 +682,6 @@ void streamed_log_use()
 {
 	const uint32_t reads = g_reads.exchange(0), bytes = g_bytes.exchange(0), asked = g_asked.exchange(0), ahead = g_ahead.exchange(0);
 	if (asked || reads)
-		streamed_host_log("[x360] world map: %u asked for, %u left for a later frame, %u reads, %u of them ahead, %u KB; %u KB kept",
-			asked, g_later.exchange(0), reads, ahead, bytes >> 10, g_block_count * (BLOCK_BYTES >> 10));
+		streamed_host_log("[x360] world map: %u asked for, %u left for a later frame, %u reads, %u of them ahead, %u KB; %u KB kept, %u wrong",
+			asked, g_later.exchange(0), reads, ahead, bytes >> 10, g_block_count * (BLOCK_BYTES >> 10), g_wrong.exchange(0));
 }

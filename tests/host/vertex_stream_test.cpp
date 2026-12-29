@@ -40,7 +40,8 @@ GuestMemoryUse guest_memory_use()
 }
 bool guest_memory_make_room() { return false; }
 bool guest_memory_is_on_demand() { return true; }
-uint32_t streamed_read(uint32_t, uint32_t, uint32_t) { return 0; }
+static uint32_t g_file;
+uint32_t streamed_read(uint32_t, uint32_t address, uint32_t) { return g_file + address - X360_STREAMED_BASE; }
 void streamed_done() {}
 bool streamed_later(uint32_t, uint32_t) { return false; }
 bool streamed_quick() { return true; }
@@ -111,6 +112,26 @@ static bool quick_as_slow()
 	return quick_ones > 1000;
 }
 
+// The shapes of a model are ranges of the same buffers. Those whose first vertex and count come to the same when one is
+// taken from the other's bits, as 62 and 250 and 50 and 246, were taken for one: a world's rocks were drawn with other vertices.
+static bool ranges_apart(uint32_t *registers, const std::vector<VertexAttribute> &attributes, const std::vector<uint8_t> &inputs,
+	const uint8_t *guest)
+{
+	for (uint32_t turn = 0; turn < 8; turn++, g_test_frame++) {
+		g_block_used = 0;
+		for (uint32_t first = 0; first < 64; first++) {
+			const VertexRange range = { first, first ^ 196 };
+			const VertexStreams *streams = nullptr;
+			if (!vertex_streams_make(registers, attributes, inputs, range, 1, streams) || streams->streams[0].bytes != range.count * STRIDE ||
+				memcmp((void *)(uintptr_t)streams->streams[0].address, guest + first * STRIDE, range.count * STRIDE)) {
+				printf("wrong: %u vertices from %u on\n", range.count, first);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 int main()
 {
 	srand(1);
@@ -171,7 +192,11 @@ int main()
 		look(++g_test_frame);
 		g_block_used = 0;
 	}
-	good = good && quick_as_slow();
+	// From the file: nothing but the key tells such draws from each other.
+	g_file = (uint32_t)(uintptr_t)guest;
+	registers[ATTRIBUTE_BUFFERS] = X360_STREAMED_BASE;
+	registers[ATTRIBUTE_BUFFERS + 1] = (1 << 20) - 1;
+	good = good && quick_as_slow() && ranges_apart(registers, attributes, inputs, guest);
 	const uint32_t each = copied / (FRAMES / 2);
 	good = good && most <= 24 << 20 && each < 60 && given_up;
 	printf("%s: kept vertices, %u reads by the GPU, %u MB at most, %u of 650 draws copied a frame, %u parts given up\n",

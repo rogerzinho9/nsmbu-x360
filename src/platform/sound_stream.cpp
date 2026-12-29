@@ -12,6 +12,7 @@
 
 #include "guest_memory.h"
 #include "sound_stream_host.h"
+#include "x360_prefetch.h"
 
 namespace {
 
@@ -108,6 +109,8 @@ void read_blocks()
 		uint8_t *const to = g_cache + index * kBlock;
 		const auto began = std::chrono::steady_clock::now();
 		const size_t got = file && fseek(file, (long)(block * kBlock), SEEK_SET) == 0 ? fread(to, 1, kBlock, file) : 0;
+		// Lines the CPU has from before aren't what the disk wrote.
+		x360_flush_cache(to, kBlock);
 		// The archive's last block is short. A failed read plays as silence.
 		memset(to + got, 0, kBlock - got);
 		if (!got)

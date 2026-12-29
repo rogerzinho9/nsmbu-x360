@@ -13,6 +13,7 @@ beside the archives, and the places that pointed to it get addresses in it (incl
 """
 import concurrent.futures
 import ctypes
+import operator
 import pathlib
 import struct
 import subprocess
@@ -192,6 +193,16 @@ def split_world(whole, gpu):
     return bytes(table) + bytes(out), geometry, geometry_end
 
 
+def sums(gpu):
+    """What src/render/streamed_data.cpp tells a block that came wrong by: a sum of each 64 KB, with zeros past the end."""
+    block, step, out = 0x10000, 0x9E3779B1, []
+    powers = [pow(step, block // 4 - 1 - i, 1 << 32) for i in range(block // 4)]
+    for at in range(0, len(gpu), block):
+        words = struct.unpack(">%dI" % (block // 4), bytes(gpu[at : at + block]).ljust(block, b"\0"))
+        out.append(sum(map(operator.mul, words, powers)) & 0xFFFFFFFF)
+    return struct.pack(">%dI" % (len(out) + 1), len(out), *out)
+
+
 def split_worlds(content, output):
     # The file starts with a list of where each world's vertices and indices are in it.
     folder, gpu, before, after = pathlib.Path("Common/course_select"), bytearray(GPU_ALIGNMENT), 0, 0
@@ -209,6 +220,7 @@ def split_worlds(content, output):
         before, after = before + len(whole), after + len(new)
     struct.pack_into(">4sI%dI" % (2 * len(geometry)), gpu, 0, GEOMETRY_MARK, len(geometry), *sum(geometry, []))
     (output / folder / "worlds.gpu").write_bytes(gpu)
+    (output / folder / "worlds.gpu.sum").write_bytes(sums(gpu))
     print("shrink_assets: the worlds, %d KB, are %d KB and a file of %d KB" % (before >> 10, after >> 10, len(gpu) >> 10))
 
 

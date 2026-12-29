@@ -791,6 +791,61 @@ bool next_part(uint32_t size)
 	return true;
 }
 
+// What was copied from the file is looked at again now and then, a few words of each copy: one that isn't what was written
+// is logged, and its part is given up.
+struct Watched {
+	uint32_t part, generation, address, bytes, sum;
+};
+std::vector<Watched> g_watched;
+
+uint32_t watched_sum(const Watched &item)
+{
+	constexpr uint32_t WORDS_MOST = 32;
+	const Part &part = g_parts[item.part];
+	const volatile uint32_t *const words = part.words + (item.address - xsdk_gpu_address(part.words)) / 4;
+	const uint32_t count = item.bytes / 4, step = std::max<uint32_t>(count / WORDS_MOST, 1);
+	uint32_t sum = 0;
+	for (uint32_t i = 0; i < count; i += step)
+		sum = sum * 0x9E3779B1u + words[i];
+	return sum;
+}
+
+// Not on X360 Mobile, which loses writes by itself (take_kept).
+void watch(uint32_t part, uint32_t address, uint32_t bytes)
+{
+	if (!guest_memory_is_on_demand())
+		return;
+	Watched item = { part, g_parts[part].generation, address, bytes, 0 };
+	item.sum = watched_sum(item);
+	g_watched.push_back(item);
+}
+
+void look_at_watched()
+{
+	constexpr uint32_t EACH_FRAME = 4, LOGGED_MOST = 40;
+	static uint32_t next, logged;
+	for (uint32_t i = 0; i < EACH_FRAME && !g_watched.empty(); i++) {
+		next = next < g_watched.size() ? next : 0;
+		const Watched item = g_watched[next];
+		Part &part = g_parts[item.part];
+		if (part.words && part.generation == item.generation && watched_sum(item) == item.sum) {
+			next++;
+			continue;
+		}
+		const bool changed = part.words && part.generation == item.generation;
+		g_watched[next] = g_watched.back();
+		g_watched.pop_back();
+		if (!changed)
+			continue;
+		if (logged++ < LOGGED_MOST)
+			LOG("[x360] %u bytes at %08X, in part %u, aren't what was copied there", item.bytes, item.address, item.part);
+		empty_part(item.part, true);
+		part.given_up = true;
+		if (item.part == g_part)
+			g_part_used = part.bytes;
+	}
+}
+
 // Memory in the part being filled, for vertices to stay in.
 GpuUpload take_kept(uint32_t bytes)
 {
@@ -826,6 +881,8 @@ GpuUpload kept_take(uint32_t bytes, KeptPlace &place)
 		g_parts[g_part].read += bytes;
 	return taken;
 }
+
+void kept_watch(const KeptPlace &place, uint32_t address, uint32_t bytes) { watch(place.part, address, bytes); }
 
 bool kept_there(KeptPlace &place)
 {
@@ -909,6 +966,7 @@ void use(Kept &kept, uint64_t frame)
 void vertex_stream_trim(bool memory_short)
 {
 	const uint64_t frame = gpu_upload_frame(), unused = memory_short ? UNUSED_FRAMES_SHORT : UNUSED_FRAMES;
+	look_at_watched();
 	if (frame % READ_FRAMES == 0)
 		give_up_sparse(frame);
 	for (uint32_t i = 0; i < g_part_count; i++) {
@@ -950,7 +1008,8 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 	}
 	static std::vector<Source> sources;
 	sources.clear();
-	uint64_t key = mix(mix(range.first, range.count), instances);
+	// In one word: mixed one after the other, 250 vertices from 62 on and 246 from 50 on had the same key.
+	uint64_t key = mix(mix(0, (uint64_t)range.first << 32 | range.count), instances);
 	uint32_t buffers = 0;
 	// Buffers whose vertices are in a file, never change, and are only read to be kept.
 	struct Fixed {
@@ -1062,6 +1121,15 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 				kept.bytes += kept.streams.streams[i].bytes;
 			for (uint64_t left = kept.parts; left; left &= left - 1)
 				g_parts[std::countr_zero(left)].read += kept.bytes;
+			if (!fixed.empty())
+				for (uint32_t i = 0; i < kept.streams.count; i++) {
+					const auto &stream = kept.streams.streams[i];
+					for (uint64_t left = kept.parts; left; left &= left - 1) {
+						const uint32_t index = std::countr_zero(left);
+						if (stream.address - xsdk_gpu_address(g_parts[index].words) < g_parts[index].bytes)
+							watch(index, stream.address, stream.bytes);
+					}
+				}
 			kept.sources = sources;
 			kept.sampled = hash_sources(sources, false);
 			// Spread, so they aren't all compared in one frame.

@@ -72,6 +72,8 @@ void read_ahead()
 		lock.unlock();
 		// Not through the FILE, whose position is the game's.
 		const ssize_t got = pread(fileno(now.file), now.memory, now.bytes, now.position);
+		// Lines the CPU has from before aren't what the disk wrote (streamed_data.cpp, load).
+		x360_flush_cache(now.memory, now.bytes);
 		lock.lock();
 		g_ahead.got = got > 0 ? (uint32_t)got : 0;
 		g_ahead.reading = false;
@@ -181,6 +183,8 @@ void read_piece(const Rest &rest, uint32_t at, uint32_t bytes)
 			break;
 		done += (uint32_t)got;
 	}
+	// What unpacks the piece before asks for lines ahead, past its end: they are from before the disk wrote these.
+	x360_flush_cache(rest.to + at, bytes);
 	// As in read_through.
 	uint8_t piece[4096];
 	while (done < bytes) {
@@ -318,6 +322,7 @@ size_t file_reads_read(void *to, size_t bytes, std::FILE *file)
 		if (large)
 			(void)fseek(file, position, SEEK_SET);
 		read = fread(to, 1, bytes, file);
+		x360_flush_cache(to, bytes);
 		if (read < bytes && ferror(file))
 			read = read_through(to, bytes, file, position);
 	}

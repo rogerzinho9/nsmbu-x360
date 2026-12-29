@@ -10,8 +10,24 @@
 #include <vector>
 
 
+// A disk whose bytes don't always get to the CPU, as past its cache: the sums must tell.
+static size_t bad_fread(void *to, size_t size, size_t count, FILE *file);
+#define fread bad_fread
 // Whole, for its slots: the addresses it returns are of 32 bits.
 #include "../../src/render/streamed_data.cpp"
+#undef fread
+
+static uint32_t g_spoilt;
+static size_t bad_fread(void *to, size_t size, size_t count, FILE *file)
+{
+	static uint32_t reads;
+	const size_t read = fread(to, size, count, file);
+	if (to == g_landing && read >= BLOCK_BYTES && ++reads % 5 == 0) {
+		((uint32_t *)to)[reads * 7919 % (BLOCK_BYTES / 4)] ^= 1u << reads % 32;
+		g_spoilt++;
+	}
+	return read;
+}
 
 static const char *g_name;
 static uint32_t g_most = 16 << 20;
@@ -52,6 +68,16 @@ int main(int count, char **arguments)
 	FILE *const file = fopen(g_name, "wb");
 	fwrite(words.data(), 4, WORDS, file);
 	fclose(file);
+	{
+		const uint32_t blocks = (WORDS * 4 + BLOCK_BYTES - 1) / BLOCK_BYTES;
+		words.resize(std::max<size_t>(words.size(), blocks * BLOCK_BYTES / 4));
+		std::vector<uint32_t> sums = { blocks };
+		for (uint32_t i = 0; i < blocks; i++)
+			sums.push_back(sum_of((const uint8_t *)words.data() + i * BLOCK_BYTES));
+		FILE *const list = fopen((std::string(g_name) + ".sum").c_str(), "wb");
+		fwrite(sums.data(), 4, sums.size(), list);
+		fclose(list);
+	}
 	bool good = true;
 	uint32_t left = 0, frames_left = 0;
 	uint32_t near = 0, came = 0, asked = 0;
@@ -124,7 +150,10 @@ int main(int count, char **arguments)
 		printf("what it starts with: %s, %s\n", kept ? "kept" : "LOST", refused ? "not another file's" : "ANOTHER FILE'S");
 		good &= kept && refused;
 	}
+	printf("%u reads spoilt\n", g_spoilt);
+	good &= g_spoilt > 100;
 	remove((std::string(g_name) + ".first").c_str());
+	remove((std::string(g_name) + ".sum").c_str());
 	remove(g_name);
 	puts(good ? "PASS" : "FAIL");
 	fflush(stdout);

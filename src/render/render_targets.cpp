@@ -366,6 +366,24 @@ bool take_tiles(RenderSurface *surface, uint32_t tile, uint32_t end)
 	return false;
 }
 
+// Frees the buffers of at least so many bytes that nothing has used for this many frames.
+void free_surfaces(uint32_t frames_unused, uint32_t least_bytes)
+{
+	for (auto &[address, place] : g_surfaces)
+		std::erase_if(place, [=](const std::unique_ptr<RenderSurface> &surface) {
+			if (surface->used + frames_unused > g_frame || surface->texture.size_bytes < least_bytes || targets_slot(surface.get()) >= 0)
+				return false;
+			if (least_bytes)
+				LOG("[x360] buffer %08X, %ux%u, let go for another scene's: unused for %u frames", surface->address, surface->width, surface->height,
+					g_frame - surface->used);
+			forget_resident(surface.get());
+			gpu_pool_free(surface->texture);
+			// Nobody may go on with what was found before.
+			g_made++;
+			return true;
+		});
+}
+
 uint32_t depth_format(uint32_t info)
 {
 	static const uint32_t formats[8] = { 0, 0x005, 0, 0x011, 0, 0x811, 0x80E, 0x81C };
@@ -392,21 +410,10 @@ uint32_t targets_made() { return g_made; }
 
 void targets_trim(bool memory_short)
 {
-	// A course's take 11 MB more than the map's, which are still there when the map loads the next course.
 	constexpr uint32_t FRAMES_UNUSED = 600, FRAMES_UNUSED_SHORT = 90, FRAMES_PER_SWEEP = 64;
 	if (g_frame % FRAMES_PER_SWEEP && !memory_short)
 		return;
-	const uint32_t unused = memory_short ? FRAMES_UNUSED_SHORT : FRAMES_UNUSED;
-	for (auto &[address, place] : g_surfaces)
-		std::erase_if(place, [=](const std::unique_ptr<RenderSurface> &surface) {
-			if (surface->used + unused > g_frame || targets_slot(surface.get()) >= 0)
-				return false;
-			forget_resident(surface.get());
-			gpu_pool_free(surface->texture);
-			// Nobody may go on with what was found before.
-			g_made++;
-			return true;
-		});
+	free_surfaces(memory_short ? FRAMES_UNUSED_SHORT : FRAMES_UNUSED, 0);
 }
 
 uint32_t targets_bytes()
@@ -444,6 +451,11 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 		return place.front().get();
 	}
 	g_made++;
+	// The scene changed, then. A course's buffers take 23 MB and the map's 12, and a scene's first frame, which makes all of
+	// its own, is when memory is shortest: those of the scene before go first. A frame's other buffers are used every frame.
+	constexpr uint32_t FRAMES_OTHER_SCENE = 8, LARGE_BYTES = 512 << 10;
+	const bool alone = place.empty();
+	free_surfaces(FRAMES_OTHER_SCENE, LARGE_BYTES);
 	auto surface = std::make_unique<RenderSurface>();
 	*surface = {};
 	surface->address = address;
@@ -455,7 +467,7 @@ RenderSurface *targets_get(uint32_t address, uint32_t width, uint32_t height, ui
 	texture_cache_written(address, surface->writes);
 	surface->contents = texture_cache_sample(address, memory_bytes(*surface));
 	// Only the first buffer of a place: another's picture is there else.
-	surface->from_memory = surface->contents && place.empty() && !depth;
+	surface->from_memory = surface->contents && alone && !depth;
 	drawn_size(width, height, surface->drawn_width, surface->drawn_height);
 	uint32_t texture_format = XSDK_FORMAT_D24S8;
 	if (!depth)

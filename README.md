@@ -100,7 +100,8 @@ incluí-la.
 
 `tools/shrink_assets.py PASTA/content SAIDA/content` faz versões menores dos arquivos do jogo. Copie a saída por cima da
 pasta `content` que vai para o console; a cópia original não muda. **O mapa-múndi precisa deste passo:** ele grava em
-`Common/course_select/worlds.gpu` os modelos e texturas dos nove mundos, 125 MB que o jogo passa a ler aos poucos. O
+`Common/course_select/worlds.gpu` os modelos e texturas dos nove mundos, 125 MB que o jogo passa a ler aos poucos, e ao
+lado `worlds.gpu.sum`, com que o jogo confere o que leu. O
 resto é o código-fonte dos shaders, que o jogo carrega e não usa.
 
 ## Testar

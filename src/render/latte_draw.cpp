@@ -268,6 +268,8 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 		return true;
 	}
 	indices.address = write_indices(indices, wide, memory);
+	if (fixed)
+		kept_watch(kept.place, indices.address, indices.total * (wide ? 4 : 2));
 	kept.indices.xenos_primitive = indices.xenos_primitive;
 	kept.indices.first = indices.first;
 	kept.indices.count = indices.count;

@@ -345,6 +345,19 @@ struct MakingTimer {
 	}
 };
 
+// An allocation failed: the guest's copies go now, and not a few frames on, but for the ones the texture being made is read
+// from. A scene's first frame makes all of its textures, with both copies of each there until then.
+void take_sources(const LatteTextureInfo *making)
+{
+	const uint32_t before = guest_memory_free_mb();
+	for (auto &[info, cached] : g_textures)
+		if (!making || (info.address != making->address && (!info.mip_address || info.mip_address != making->mip_address)))
+			take_source(info, cached);
+	static uint32_t logged;
+	if (logged++ < 30)
+		LOG("[x360] no memory: textures' first copies let go, %u MB free, then %u", before, guest_memory_free_mb());
+}
+
 bool make(const LatteTextureInfo &info, Cached &cached)
 {
 	const MakingTimer timer;
@@ -368,6 +381,7 @@ bool make(const LatteTextureInfo &info, Cached &cached)
 	NTSTATUS status = latte_texture_create(info, guest, cached.texture, first);
 	if (status == STATUS_NO_MEMORY) {
 		free_unused(GPU_UPLOAD_FRAMES + 1);
+		take_sources(&info);
 		status = latte_texture_create(info, guest, cached.texture, first);
 	}
 	streamed_done();
@@ -658,7 +672,11 @@ void map_prepare(void)
 	g_map_asked = true;
 }
 
-void texture_cache_make_room() { free_unused(GPU_UPLOAD_FRAMES + 1); }
+void texture_cache_make_room()
+{
+	free_unused(GPU_UPLOAD_FRAMES + 1);
+	take_sources(nullptr);
+}
 
 void texture_cache_trim(bool memory_short)
 {
