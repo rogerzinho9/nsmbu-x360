@@ -9,6 +9,7 @@ usage: tools/decompile.py [IMAGE.wux]        without IMAGE: the one .wux or .wud
 3. translates code/red-pro2.rpx to C in nsmbu-recomp/build/gen (recomp.py, then tools/post_recomp.py and
    tools/memory_patches.py);
 4. lists every executable's sections, functions and imports in nsmbu-recomp/build/analysis.
+The disc with New Super Luigi U too (its name says Luigi) has folders of its own, ending in -nslu; NSLU=1 ./build.sh takes that code.
 A step already done is kept; delete its folder to redo it. All of it is made from the game: never publish it.
 """
 import hashlib
@@ -28,6 +29,7 @@ ANALYSIS = RECOMP / "build/analysis"
 EXTRACTOR = ROOT / "build/host/nsmbu-extract"
 KEY_BYTES = 16
 sys.path[:0] = [str(RECOMP / "tools/lib"), str(RECOMP / "recomp")]
+import builds  # noqa: E402
 import game_keys  # noqa: E402
 import memory_patches  # noqa: E402
 import post_recomp  # noqa: E402
@@ -105,6 +107,12 @@ def has_data_imports_at(base):
     return table.exists() and (", 0x%08Xu, " % base) in table.read_text()
 
 
+def use_folders(image):
+    global DISC, GEN, ANALYSIS
+    if "luigi" in image.name.lower():
+        DISC, GEN, ANALYSIS = (path.with_name(path.name + "-nslu") for path in (DISC, GEN, ANALYSIS))
+
+
 def post_recomp_version():
     parts = [pathlib.Path(module.__file__).read_bytes() for module in (post_recomp, memory_patches)]
     return hashlib.sha256(b"".join(parts)).hexdigest() + "\n"
@@ -120,7 +128,10 @@ def translate():
         print("decompile: %s is up to date" % GEN)
         return
     # Into a folder of its own, then only what changed: the compile takes an hour, and goes by the files' times.
-    fresh = GEN.with_name("gen.new")
+    build = builds.by_sha256(hashlib.sha256(rpx.read_bytes()).hexdigest())
+    if not build:
+        sys.exit("decompile: %s isn't an executable nsmbu-recomp knows" % rpx)
+    fresh = GEN.with_name(GEN.name + ".new")
     shutil.rmtree(fresh, ignore_errors=True)
     fresh.mkdir(parents=True)
     # Its big outputs come from one process a core; two cores stay free.
@@ -136,7 +147,7 @@ def translate():
     subprocess.run([sys.executable, "-c", run, RECOMP / "recomp/recomp.py", hex(base), rpx, fresh, "--jobs", str(jobs)],
                    check=True, env=os.environ | {"PYTHONPATH": str(RECOMP / "recomp")})
     post_recomp.process_folder(fresh)
-    memory_patches.process_folder(fresh)
+    memory_patches.process_folder(fresh, build.name)
     (fresh / version.name).write_text(post_recomp_version())
     GEN.mkdir(parents=True, exist_ok=True)
     changed = 0
@@ -165,6 +176,7 @@ def analyse():
 
 def main():
     image = find_image()
+    use_folders(image)
     build_extractor()
     extract(image)
     translate()

@@ -69,6 +69,15 @@ avisa.
 dá memória a uma página quando um heap entrega o bloco e a retoma quando falta. Os 288 MB são uma meta: acima deles o jogo
 continua, e o log avisa.
 
+**O disco com New Super Luigi U.** O executável é outro: as mesmas funções ficam em outros endereços, e `memory_patches.py`
+acha cada uma pela distância (`NSLU_SHIFTS`). O bss tem 4 MB a mais, quase todos dos dois arrays do player de vídeo, que só
+ganham memória se alguém os tocar (`X360_STATIC_IDLE_BEGIN`). Como não há decodificador H.264, a cena de vídeo é dada por
+terminada (`NSLU_OWN_HOOKS`); antes, ela esperava para sempre numa tela preta.
+
+**O driver de som é feito por uma thread só.** O jogo cria esse objeto quando alguém o pede pela primeira vez, e o marca como
+pronto antes de terminar. No Wii U a ordem das threads escondia isso; aqui, em cerca de uma abertura a cada 25, uma segunda
+thread usava listas ainda vazias e o jogo fechava. `sound_driver.cpp` faz as outras esperarem.
+
 **Texturas pequenas dividem páginas.** O kernel dá no mínimo 64 KB por alocação, e o mapa tem mais de 350 texturas de uns 3 KB:
 sozinhas, ocupavam 22 MB. `gpu_pool.cpp` divide cada página em blocos de 4 KB, o alinhamento que a GPU pede.
 
@@ -169,8 +178,9 @@ Quando o xsdk envia comandos, `gpu_upload_take` passa à página seguinte (`PAGE
 
 **No X360 Mobile, uma passagem só para a tela.** Quando um desenho sem teste de profundidade vem antes de um com teste, ele
 troca de passagem sem esperar a anterior, e botões e textos somem por um quadro. Por isso, só nele, os desenhos sem teste ganham
-um em que sempre passam (`latte_draw.cpp`), e a tela é copiada duas vezes (`bring_out`), pois a primeira cópia pode sair antes
-dos últimos desenhos.
+um em que sempre passam (`latte_draw.cpp`). Ele também fecha a passagem quando o xsdk envia comandos no meio dela, e o último
+desenho some; nenhuma cópia a mais da tela resolve isso, e cada uma custa 2 FPS. O que resolve é a opção
+`submit_on_primary_buffer_end` do app em `false`: numa fase, os quadros com o relógio preto foram de 15% a nenhum.
 
 **Só o controle.** O jogo não pergunta mais se é com Wii Remote ou GamePad: `memory_patches.py` deixa o estado dessa tela
 passar direto com a primeira opção, e o "voltar" da tela seguinte pula por cima dela.

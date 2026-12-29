@@ -10,8 +10,8 @@
 #include "x360_streamed_data.h"
 #include "xsdk/log.h"
 
-// CourseSelectCacheMgr's instance, and what is where in it.
-enum { CACHE_POINTER = 0x101AC2F8, CACHE_COUNT = 0x10, CACHE_ENTRIES = 0x18, CACHE_AT = 0x6A4, CACHE_STOLEN = 0x6A8 };
+// What is where in CourseSelectCacheMgr's instance.
+enum { CACHE_COUNT = 0x10, CACHE_ENTRIES = 0x18, CACHE_AT = 0x6A4, CACHE_STOLEN = 0x6A8 };
 enum { ENTRY_NAME = 4, STACK_BYTES = 0x100, WORLD_DIGIT = 4 };
 
 static bool loading;
@@ -42,9 +42,9 @@ static bool loaded(Cpu *c, uint32_t loader, uint32_t name)
 	return c->r[3] & 0xFF;
 }
 
-void world_cache_want(Cpu *c, uint32_t loader, uint32_t name)
+void world_cache_want(Cpu *c, uint32_t loader, uint32_t name, uint32_t cache_pointer)
 {
-	const uint32_t cache = ld32(CACHE_POINTER);
+	const uint32_t cache = ld32(cache_pointer);
 	if (loading || !cache || !is_world(text(name)))
 		return;
 	const Cpu before = *c;

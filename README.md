@@ -24,6 +24,19 @@ português de Portugal, o único que a Nintendo fez. Os outros idiomas ficam em 
 Este projeto não contém código nem dados do jogo. Use a sua própria cópia. O `nsmbu_game.xex` contém o código
 recompilado dela e o `shaders.bin`, os shaders dela, portanto não os distribua.
 
+## O disco com New Super Luigi U
+
+O disco que junta os dois jogos também serve, e é o recomendado: um botão verde no menu troca de New Super Mario Bros. U para
+New Super Luigi U e volta, cada um com os seus três saves. `tools/decompile.py` reconhece esse disco pelo nome do arquivo e
+usa pastas à parte, terminadas em `-nslu`; `NSLU=1 ./build.sh nsmbu_game` compila esse jogo em `build-nslu`.
+
+Esse disco só foi visto no X360 Mobile, ainda não num console. Lá, uma área de cada fase principal dos nove mundos, nos dois
+jogos, abriu sem objetos nem texturas faltando; nem todas as áreas secundárias e fases secretas foram vistas. Os Desafios e a
+Corrida Turbo rodam; a Batalha de Moedas pede dois controles e não foi jogada.
+
+Os Vídeos Extras desse disco não tocam: são arquivos H.264, e não há decodificador aqui. A lista abre, e escolher um vídeo
+volta a ela. A pasta `Common/mp4`, de vários gigabytes, não precisa ir para o console.
+
 ## Controles
 
 Como no port de New Super Mario Bros. Wii para o Xbox 360:
@@ -140,6 +153,9 @@ teste fica em `nsmbu.log`, ao lado do `.xex`.
 
 O app se apresenta como um console em inglês. Um `language.txt` ao lado do `.xex` com o número do idioma (`9` é português)
 vale no lugar dele.
+
+4. No mesmo lugar, mude `submit_on_primary_buffer_end` para `false`. Com ele ligado, um desenho some por um quadro em cerca de
+   um a cada sete: o relógio da fase pisca em preto, por exemplo.
 
 Antes de mover ou apagar a pasta, remova o jogo da lista do app: com a pasta ausente, o app fecha ao abrir.
 

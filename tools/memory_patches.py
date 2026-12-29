@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Makes the game reserve less memory than on the Wii U, which gives it 1 GB, and use it by the page; decompile.py runs it.
 
-usage: tools/memory_patches.py FOLDER        FOLDER: recomp.py's output (code_*.c). Running it again changes nothing.
+usage: tools/memory_patches.py FOLDER [BUILD]        FOLDER: recomp.py's output (code_*.c). Running it again changes nothing.
+BUILD: the executable's, by its name in nsmbu-recomp/recomp/builds.py. The addresses here are EU_V0's, the first disc's.
 
 The game takes all of MEM2 in one heap and gives fixed parts of it away at boot. Each patch changes the constant one
 instruction loads. A cache that turns out too small shows as a null pointer in the world map, not at boot.
@@ -101,7 +102,7 @@ HOOKS = {
     0x024EFB00: "guest_heap_zero(ld32(r30 + 0x3B4u), r10 * 0x88u); goto L_024EFBF8;",
     # The world map's cache, loading its next entry at boot; and an archive looked up by its name.
     0x021AF508: "if (world_cache_skips(r30)) goto L_021AF6AC;",
-    0x02982B60: "world_cache_want(c, r3, r4);",
+    0x02982B60: "world_cache_want(c, r3, r4, 0x101AC2F8u);",
     # An archive just unpacked, about to be flushed from the CPU's cache.
     0x029816A0: "world_cache_unpacked(r3, r4);",
     # The game's two unpackers (src/yaz0.h): of an archive that comes in pieces, past the header's; and of a whole one.
@@ -120,6 +121,9 @@ HOOKS = {
     0x0293CD70: "r0 = 0u; st8(r3 + 0x3960u, r0); st8(r3 + 0x3961u, r0);",
     0x0293CEF8: "goto L_0293CF28;",
     0x0293D144: "r4 -= 0x20u;",
+    # The sound driver, made by the first thread that asks for it (src/platform/sound_driver.h).
+    0x02A890E0: "r0 = sound_driver_made(c);",
+    0x02A890FC: "sound_driver_done();",
     # The six buffers agl's renderer records its commands in, 4 MB each: the title uses 0.3 of all of them.
     0x02A0DAE4: "if (r28 > 0x100000u) r28 = 0x100000u;",
 }
@@ -129,9 +133,53 @@ for step in (0x02515644, 0x025160E8, 0x0251F66C, 0x0253E5C8, 0x0253EC34, 0x02562
     HOOKS[step] = "course_menu_waits();"
 for call in SPARSE_CALLS:
     HOOKS[call], HOOKS[call + 4] = SPARSE % 1, SPARSE % 0
+
+# The disc with New Super Luigi U too: how far each of the addresses above is from there on. Where both executables have the same
+# function, as in all but the last dozen, its instructions were compared; those others were read side by side.
+NSLU_SHIFTS = (
+    (0x0202746C, 0x1F84), (0x02027558, 0x1FE0), (0x021AF3AC, 0x65F4), (0x024EF4D0, 0x198B8), (0x02515644, 0x1B7D0), (0x025160E8, 0x1B81C),
+    (0x0251F66C, 0x1D088), (0x0253E5C8, 0x1DB58), (0x0253EC34, 0x1DB68), (0x02562F50, 0x1E65C), (0x02565864, 0x1E664), (0x025CF1B8, 0x24CE0),
+    (0x025D49B0, 0x33DB8), (0x025D9128, 0x35C14), (0x0293186C, 0x659AC), (0x0293CD70, 0x65A30), (0x0296843C, 0x6B270), (0x0297A6F4, 0x6C4E4),
+    (0x0297A7C8, 0x6C4DC), (0x029816A0, 0x71110), (0x02983588, 0x713A4), (0x02984A54, 0x713AC), (0x029AF75C, 0x72A7C), (0x029B948C, 0x72AFC),
+    (0x029BFC20, 0x75620), (0x02A0DAE4, 0x75E24), (0x02A890C8, 0xC55B8))
+# What isn't the same there: the constants of CommentMgr, whose heaps are made larger; the page before the choice of players, 16
+# bytes further on; and the world map's cache's variable.
+NSLU_PATCHES = {
+    0x0297A6F4: (21 << 16, 0xC000),
+    0x0297A764: (17 << 16, 0x17000),
+}
+NSLU_HOOKS = {
+    0x0293CD70: "r0 = 0u; st8(r3 + 0x3970u, r0); st8(r3 + 0x3971u, r0);",
+    0x02982B60: "world_cache_want(c, r3, r4, 0x101D6AE0u);",
+}
+# Only there, at its own addresses. The extra films: nothing here decodes H.264, and the scene that plays one waited for the first
+# picture on a black screen for good. Each counts as begun and over, so the game goes back to the list.
+NSLU_OWN_HOOKS = {
+    0x029A9908: "r3 = 1u;",
+    0x029A9988: "r3 = 1u;",
+}
+BUILDS = ("EU_V0", "NSMBU_NSLU_EU")
+HOOK_LABEL = re.compile(r"\bL_([0-9A-F]{8})\b")
+
+
+def for_build(build):
+    """The constants and the hooks at that executable's addresses."""
+    if build not in BUILDS:
+        sys.exit("memory_patches: not a build this knows: %s" % build)
+    if build == "EU_V0":
+        return {**PATCHES, **RESTORED}, HOOKS
+
+    def shift(address):
+        return next(by for start, by in reversed(NSLU_SHIFTS) if start <= address)
+    hooks = {address + shift(address): HOOK_LABEL.sub(lambda m: "L_%08X" % (int(m[1], 16) + shift(address)), code)
+             for address, code in {**HOOKS, **NSLU_HOOKS}.items()}
+    hooks.update(NSLU_OWN_HOOKS)
+    return {address + shift(address): value for address, value in {**PATCHES, **NSLU_PATCHES}.items()}, hooks
+
+
 HOOK_MARK = "/* tools/memory_patches.py */"
 DECLARATIONS = "".join("#include \"%s\" %s\n" % (name, HOOK_MARK) for name in ("guest_memory.h", "platform/sound_stream.h", "world_cache.h",
-                                                                               "yaz0.h", "platform/course_menu.h", "text_run.h"))
+                                                                               "yaz0.h", "platform/course_menu.h", "platform/sound_driver.h", "text_run.h"))
 
 
 # The game's loop that measures a text, by its instructions: length + 1; more than the limit?; place + 1; if so, out; the byte
@@ -159,10 +207,10 @@ def add_text_runs(text):
     return text, len(places)
 
 
-def add_hooks(text, left):
+def add_hooks(text, hooks, left):
     text = "".join(line for line in text.splitlines(True) if HOOK_MARK not in line)
     added = False
-    for address, code in HOOKS.items():
+    for address, code in hooks.items():
         at = text.find("/* %08X: " % address)
         if at < 0:
             continue
@@ -174,7 +222,8 @@ def add_hooks(text, left):
     left.text_runs += runs
     added |= runs > 0
     if added:
-        at = text.index("\nvoid ") + 1
+        # Before the first function, or the first part of a split one.
+        at = min(place for place in (text.find("\nvoid "), text.find("\nstatic ")) if place >= 0) + 1
         text = text[:at] + DECLARATIONS + text[at:]
     return text
 
@@ -183,9 +232,9 @@ class HooksLeft(set):
     text_runs = 0
 
 
-def process_folder(folder):
-    patches = {**PATCHES, **RESTORED}
-    left, hooks_left = dict(patches), HooksLeft(HOOKS)
+def process_folder(folder, build="EU_V0"):
+    patches, hooks = for_build(build)
+    left, hooks_left = dict(patches), HooksLeft(hooks)
     for path in sorted(folder.glob("code_*.c")):
         text = new = path.read_text()
         for address, (old, value) in patches.items():
@@ -197,7 +246,7 @@ def process_folder(folder):
                 sys.exit("memory_patches: %08X loads %s, not %08X: another version of the game?" % (address, found[1], old))
             new = line.sub(lambda m: "= 0u + 0x%08Xu;%s" % (value, m[2]), new)
             del left[address]
-        new = add_hooks(new, hooks_left)
+        new = add_hooks(new, hooks, hooks_left)
         if new != text:
             path.write_text(new)
     if left:
@@ -206,8 +255,8 @@ def process_folder(folder):
         sys.exit("memory_patches: no instruction at " + ", ".join("%08X" % a for a in sorted(hooks_left)))
     if hooks_left.text_runs < TEXT_LOOPS_LEAST:
         sys.exit("memory_patches: only %d of the loops that measure a text" % hooks_left.text_runs)
-    print("memory_patches: %d constants, %d calls from the heaps, %d texts measured" % (len(PATCHES), len(HOOKS), hooks_left.text_runs))
+    print("memory_patches: %d constants, %d calls from the heaps, %d texts measured" % (len(PATCHES), len(hooks), hooks_left.text_runs))
 
 
 if __name__ == "__main__":
-    process_folder(pathlib.Path(sys.argv[1]))
+    process_folder(pathlib.Path(sys.argv[1]), *sys.argv[2:3])

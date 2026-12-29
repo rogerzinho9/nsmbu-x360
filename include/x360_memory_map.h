@@ -21,7 +21,7 @@ enum {
 	// Where the game's PowerPC code sits. The recompiled code never reads it, only takes addresses in it, so it is
 	// reserved and not committed: it costs nothing, and a read of it stops there and not in some other data.
 	X360_GUEST_TEXT_BASE = 0x02000000,
-	X360_GUEST_TEXT_BYTES = 0x00AB0000,
+	X360_GUEST_TEXT_BYTES = 0x00B80000,
 
 	// The game's data, bss and default heap: 1 GB on the Wii U. These are addresses, only reserved. The game's heaps give
 	// parts of it to others that use little of them, so a page gets memory when a heap hands it out
@@ -42,8 +42,12 @@ enum {
 	X360_SOUND_BASE = 0x40000000,
 	X360_SOUND_BYTES = 0x0F010000,
 	X360_SOUND_LOW_BYTES = X360_MB(78) + 0x10000,
-	// The game's data and bss, before its default heap.
-	X360_MEM2_STATIC_BYTES = 0x0022A000 + 0x1000,
+	// The game's data and bss, before its default heap; with New Super Luigi U, 4 MB more of bss.
+	X360_MEM2_STATIC_BYTES = 0x00618000 + 0x1000,
+	// Most of that is its film player's, two arrays one after the other: pages there get memory when something writes them.
+	// On the first disc, whose default heap starts at 0x1022A000, this is heap, which gets its memory in the same way.
+	X360_STATIC_IDLE_BEGIN = X360_MEM2_BASE + 0x00240000,
+	X360_STATIC_IDLE_END = X360_MEM2_BASE + 0x005F0000,
 #ifdef X360_MEASURE_MEMORY
 	// More than the console has, for an emulator, to see how much the game asks for: cmake -DX360_MEASURE_MEMORY=ON.
 	X360_MEM2_COMMIT_BYTES = X360_MEM2_BYTES,

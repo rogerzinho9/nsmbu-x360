@@ -17,7 +17,7 @@ struct Cpu;
 // The boot's loading of the cache is at this entry: whether to leave it out.
 bool world_cache_skips(uint32_t entry);
 // Something looks up an archive by name, a guest string object: loads it if it is a world's and isn't there.
-void world_cache_want(struct Cpu *c, uint32_t loader, uint32_t name);
+void world_cache_want(struct Cpu *c, uint32_t loader, uint32_t name, uint32_t cache_pointer);
 
 // An archive was read and unpacked there: makes the places that name data left in the file what the game expects.
 void world_cache_unpacked(uint32_t data, uint32_t bytes);

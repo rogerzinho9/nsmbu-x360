@@ -55,6 +55,9 @@ EDITS = {
                           (r"        sec\.size = be32\(sh \+ 20\);\n",
                            "        sec.size = be32(sh + 20);\n"
                            "        if (sec.type != 0x80000004 && (sec.addr < mem::kMem2Start || sec.addr >= mem::kMem2End)) continue;\n"),
+                          # Its pages are new, and so 0 already: to write that would give memory to those nothing uses.
+                          (r"    if \(mem2_lo < mem2_hi\) memset\(mem::ptr\(mem2_lo\), 0, mem2_hi - mem2_lo\);\n", ""),
+                          (r"            memset\(mem::ptr\(sec\.addr\), 0, sec\.size\);\n", ""),
                           (r"    memset\(ptr\(start\), 0, size\);\n",
                            "    guest_heap_commit(start, size);\n    memset(ptr(start), 0, size);\n"),
                           (r"constexpr uint32_t kTextSize = 0x01000000;", "constexpr uint32_t kTextSize = X360_GUEST_TEXT_BYTES;"),

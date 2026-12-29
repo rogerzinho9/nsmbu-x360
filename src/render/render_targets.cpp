@@ -323,11 +323,6 @@ void bring_out(const Resident &item)
 		XsdkColorTarget target = { surface.depth ? (uint32_t)XSDK_TARGET_8_8_8_8 : surface.target_format, item.tile };
 		xsdk_gpu_set_targets(surface.drawn_width, surface.drawn_height, &target, 1, item.tile);
 	}
-	// X360 Mobile may copy before the last draws are in the picture. The second copy finds them there.
-	if (!surface.depth && slot >= 0 && !guest_memory_is_on_demand()) {
-		xsdk_gpu_resolve_target((uint32_t)slot, &surface.texture, nothing);
-		xsdk_gpu_set_targets(g_drawn_width, g_drawn_height, g_targets, g_target_count, g_depth_tile);
-	}
 	if (surface.depth)
 		xsdk_gpu_resolve_depth_texture(&surface.texture);
 	else

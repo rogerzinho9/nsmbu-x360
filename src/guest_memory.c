@@ -304,7 +304,7 @@ void guest_heap_commit(uint32_t address, uint32_t bytes)
 // A heap's name: the first word of its object that points to letters.
 static const char *heap_name(uint32_t heap)
 {
-	enum { WORDS = 0x24, LEAST = 4, STATIC_DATA = 0x10300000 };
+	enum { WORDS = 0x24, LEAST = 4, STATIC_DATA = X360_MEM2_BASE + X360_MEM2_STATIC_BYTES };
 	for (uint32_t i = 0; i < WORDS; i++) {
 		const uint32_t text = ((const uint32_t *)heap)[i];
 		if (text < X360_MEM2_BASE || text >= STATIC_DATA)
@@ -679,7 +679,8 @@ bool guest_memory_init(void)
 		all_placed &= allocate(&region);
 	}
 	if (all_placed) {
-		guest_heap_commit(X360_MEM2_BASE, X360_MEM2_STATIC_BYTES);
+		guest_heap_commit(X360_MEM2_BASE, X360_STATIC_IDLE_BEGIN - X360_MEM2_BASE);
+		guest_heap_commit(X360_STATIC_IDLE_END, X360_MEM2_BASE + X360_MEM2_STATIC_BYTES - X360_STATIC_IDLE_END);
 		// The game's MEM1 heap puts its header here as it starts.
 		const bool header = guest_memory_touch(X360_MEM1_BASE);
 		xsdk_log_write("%s: memory for the start of MEM1", header ? "PASS" : "FAIL");

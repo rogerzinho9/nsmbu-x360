@@ -88,6 +88,7 @@ add_library(cafe STATIC EXCLUDE_FROM_ALL ${CAFE_SOURCES} ${ZLIB_SOURCES}
 	src/dispatch_recent.cpp
 	src/platform/file_reads.cpp
 	src/platform/content_index.cpp
+	src/platform/sound_driver.cpp
 	src/platform/pc_parts.cpp
 	src/platform/save_x360.cpp
 	src/platform/sound_stream.cpp
