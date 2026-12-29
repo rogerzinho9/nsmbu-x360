@@ -81,6 +81,10 @@ thread usava listas ainda vazias e o jogo fechava. `sound_driver.cpp` faz as out
 **Texturas pequenas dividem páginas.** O kernel dá no mínimo 64 KB por alocação, e o mapa tem mais de 350 texturas de uns 3 KB:
 sozinhas, ocupavam 22 MB. `gpu_pool.cpp` divide cada página em blocos de 4 KB, o alinhamento que a GPU pede.
 
+**Sem memória, a imagem para.** O jogo descompacta uma fase inteira, até 61 MB, com o mapa ainda na tela, e cada quadro do
+mapa tomava de volta o que o renderer tinha soltado. Quando a espera por espaço passa de 100 ms, a última imagem fica na
+tela, nada é desenhado e o renderer solta tudo o que pode refazer (`guest_memory_picture_held`), até a próxima cena.
+
 **No console, um bloco grande só ganha memória onde é tocado.** O jogo zera ou nem usa boa parte do que pede. A falha do
 primeiro acesso chega a `src/fault_log.c`, e `guest_memory_touch` dá memória a até 64 KB em volta. O kernel não falha assim,
 ele devolve erro: antes de passar memória do jogo a ele, chame `guest_heap_commit`. O X360 Mobile não tem esse gancho, e nele
@@ -108,6 +112,10 @@ O disco escreve num bloco à parte (`g_landing`), copiado depois. A cópia de um
 bloco seguinte, e uma pedida enquanto o disco o escrevia podia ficar no cache da CPU com o que havia antes. Depois de cada
 leitura o cache desse trecho é limpo, e cada bloco é conferido com a soma de `worlds.gpu.sum`, que `shrink_assets.py` faz:
 um bloco errado é lido de novo e vai para o log. Sem esse arquivo, nada é conferido.
+
+**Uma cópia abandonada ainda é desenhada.** Para juntar os vértices espalhados, partes da memória deles são abandonadas, e o
+que ainda está na tela é copiado de novo. No mapa isso vem do disco: até chegar, vale a cópia antiga (`kept_still`,
+`draw_leaving`). Antes, a peça sumia da tela. `tests/host/vertex_stream_test.cpp` testa isso.
 
 **A chave dos vértices guardados** (`vertex_streams_make`) leva o primeiro vértice e a quantidade numa palavra só. Misturados
 um depois do outro, 250 vértices a partir do 62 e 246 a partir do 50 tinham a mesma chave, e uma peça do mapa era desenhada

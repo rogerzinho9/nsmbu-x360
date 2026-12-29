@@ -67,6 +67,11 @@ void guest_memory_trimmed(void);
 bool guest_memory_asked(void);
 // What a thread short of memory has given back at once, whatever the renderer is doing. Not called on the renderer's own.
 void guest_memory_on_short(void (*give_back)(void));
+// Once room didn't come in time, the renderer keeps the last picture on the screen and has next to nothing in memory: a course
+// is unpacked while the map is still drawn, and each frame of it would take the room again. True until the next scene is
+// made, or till the game has asked for nothing for a while.
+bool guest_memory_picture_held(void);
+void guest_memory_new_scene(void);
 // At once, for memory that couldn't be had: takes back what no block uses. False if there was none.
 bool guest_memory_make_room(void);
 typedef struct {

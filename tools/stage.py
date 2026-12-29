@@ -473,7 +473,7 @@ EDITS["src/hooks/cs_probe.cpp"] = [
      "extern \"C\" void nsmbu_align_map_camera(Cpu*) {\n"
      "    input::step_done();\n"),
     (r"(    if \(factory == GC\(0x0202B4C8\)\) \{\n)",
-     "    LOG(\"[scene] made by %08X\", factory);\n    if (factory == GC(0x0202B4C8)) {\n"),
+     "    LOG(\"[scene] made by %08X\", factory);\n    guest_memory_new_scene();\n    if (factory == GC(0x0202B4C8)) {\n"),
     # The map's loading begins, from the saves or from a course. 0202B4C8 is a course, which needs that memory.
     (r'        LOG\("\[scene\] CourseSelect from save \(controller %s\)",\n(.*?;)\n',
      '    {\n        map_prepare();\n        LOG("[scene] CourseSelect from save (controller %s)",\n'
@@ -481,7 +481,7 @@ EDITS["src/hooks/cs_probe.cpp"] = [
     (r"extern \"C\" void hook_02994164\(Cpu\* c\) \{\n",
      "namespace gx2 { void finish_last_frame(); }\nextern \"C\" void hook_02994164(Cpu* c) {\n    gx2::finish_last_frame();\n"),
     (r"    interp::begin_course_setup\(\);\n", "    gx2::finish_last_frame();\n    interp::begin_course_setup();\n"),
-    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "input_steps.h"\n#include "map_textures.h"\n')]
+    (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "input_steps.h"\n#include "guest_memory.h"\n#include "map_textures.h"\n')]
 # For GX2DrawDone, on the game's own thread: a course, with no other scene to come and no wipe over it. Not the map: it won
 # 0.6 FPS there on the console, and vertices came out torn.
 EDITS["src/mods/sdk/nsmbu.cpp"] = [

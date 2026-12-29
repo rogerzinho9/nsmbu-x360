@@ -175,7 +175,10 @@ static bool runs_short(void)
 	pthread_create(&renderer, NULL, render_late, NULL);
 	for (uint32_t at = 0; at < BYTES; at += 4096)
 		*word(BASE + HEADER + at) = at;
-	bool good = !cache_pages && !held_pages;
+	// It took long enough for the picture to be held, which a new scene ends.
+	bool good = !cache_pages && !held_pages && guest_memory_picture_held();
+	guest_memory_new_scene();
+	good &= !guest_memory_picture_held();
 	pthread_join(renderer, NULL);
 	for (uint32_t at = 0; at < BYTES; at += 4096)
 		good &= *word(BASE + HEADER + at) == at;

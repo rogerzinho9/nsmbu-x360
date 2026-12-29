@@ -225,6 +225,15 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 	KeptIndices &kept = table[key];
 	const uint64_t frame = gpu_upload_frame();
 	const bool fixed = streamed(address);
+	const auto take_kept = [&] {
+		indices.values.clear();
+		indices.xenos_primitive = kept.indices.xenos_primitive;
+		indices.first = kept.indices.first;
+		indices.count = kept.indices.count;
+		indices.total = kept.indices.total;
+		indices.address = kept.indices.address;
+		return true;
+	};
 	if (kept.made) {
 		const bool check = kept.checked + FRAMES_PER_CHECK <= frame;
 		if (kept_there(kept.place) &&
@@ -233,22 +242,16 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 					(!check || kept_hash(address, bytes, true) == kept.contents)))) {
 			if (check)
 				kept.checked = frame;
-			indices.values.clear();
-			indices.xenos_primitive = kept.indices.xenos_primitive;
-			indices.first = kept.indices.first;
-			indices.count = kept.indices.count;
-			indices.total = kept.indices.total;
-			indices.address = kept.indices.address;
-			return true;
+			return take_kept();
 		}
 		// Its part was given up, or it changed, which the comparison of all of it below tells.
-		kept.made = false;
+		kept.made = fixed && kept_still(kept.place);
 	}
 	const bool waits = fixed && kept.retry > frame;
-	if (waits && !streamed_quick())
-		return false;
-	if (fixed && streamed_later(address, bytes))
-		return false;
+	// Till the disk has them, those that were given up do.
+	if ((waits && !streamed_quick()) || (fixed && streamed_later(address, bytes)))
+		return kept.made && take_kept();
+	kept.made = false;
 	const uint32_t from = fixed ? streamed_read(STREAMED_INDICES, address, bytes) : address;
 	const bool read = from && make_indices(registers, primitive, count, type, from, indices);
 	streamed_done();

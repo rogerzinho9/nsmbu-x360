@@ -3,9 +3,10 @@
 Camada de Xbox 360 para o [nsmbu-recomp](https://github.com/nsmbu-recomp/nsmbu-recomp): o recompilador e o runtime vêm de lá, e aqui fica só o que é
 do console. O alvo é um 360 com RGH ou JTAG.
 
-**Estado:** num Xbox 360 o jogo roda título, menus, mapa e fases com som: quase sempre 57 a 60 fps nas fases e 27 a 45 no mapa,
-sem cair em 15 minutos (2026-12-26). O que mudou desde essa medida, a água do mapa, a memória dos vértices e o log em
-segundo plano, só foi visto no X360 Mobile.
+**Estado:** num Xbox 360 o jogo roda título, menus, mapa e fases com som: cerca de 60 fps nas fases e 46 no mapa
+(medianas de 2026-12-29). Nessa partida ele fechou por falta de memória ao entrar no castelo do primeiro mundo, e o mapa
+tinha peças que sumiam. As correções das duas coisas só passaram nos testes do PC; ainda não rodaram num console.
+O mapa ainda para por até 2 segundos ao abrir.
 
 | | |
 |---|---|
@@ -30,7 +31,7 @@ O disco que junta os dois jogos também serve, e é o recomendado: um botão ver
 New Super Luigi U e volta, cada um com os seus três saves. `tools/decompile.py` reconhece esse disco pelo nome do arquivo e
 usa pastas à parte, terminadas em `-nslu`; `NSLU=1 ./build.sh nsmbu_game` compila esse jogo em `build-nslu`.
 
-Esse disco só foi visto no X360 Mobile, ainda não num console. Lá, uma área de cada fase principal dos nove mundos, nos dois
+Num console, esse disco já rodou os menus, o mapa e algumas fases dos dois jogos. No X360 Mobile, uma área de cada fase principal dos nove mundos, nos dois
 jogos, abriu sem objetos nem texturas faltando; nem todas as áreas secundárias e fases secretas foram vistas. Os Desafios e a
 Corrida Turbo rodam; a Batalha de Moedas pede dois controles e não foi jogada.
 

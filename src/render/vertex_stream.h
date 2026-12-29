@@ -64,6 +64,8 @@ struct KeptPlace {
 GpuUpload kept_take(uint32_t bytes, KeptPlace &place);
 // Whether what was put there still is; to be asked before each draw that reads it.
 bool kept_there(KeptPlace &place);
+// Whether it was given up but can be drawn all the same this frame, as what would take its place isn't here yet.
+bool kept_still(const KeptPlace &place);
 // Has what was written there looked at again now and then, as nothing else may change it.
 void kept_watch(const KeptPlace &place, uint32_t address, uint32_t bytes);
 // All the words there, or some spread over them.

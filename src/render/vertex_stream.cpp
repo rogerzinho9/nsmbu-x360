@@ -605,6 +605,8 @@ struct Kept {
 	uint32_t counted;
 	// The parts its streams are in, a bit each; 0 while it isn't kept.
 	uint64_t parts;
+	// Those of its last copy, which were given up and are still as they were: good till the file's vertices are here again.
+	uint64_t leaving;
 	// Its streams are in the frame's own memory, good for what is drawn again from the same while this is
 	// gpu_upload_round(). 0 for none.
 	uint64_t round;
@@ -619,7 +621,8 @@ struct Part {
 	uint64_t frame;
 	// What was read of it since the count began, each draw's once.
 	uint32_t read;
-	bool given_up;
+	// given_up: nothing is put there any more. whole: and what is there is good.
+	bool given_up, whole;
 };
 Part g_parts[KEPT_PARTS];
 uint32_t g_part_count, g_part, g_part_used, g_kept_kicks;
@@ -699,15 +702,22 @@ void empty_part(uint32_t index, bool moves = false)
 {
 	if (moves) {
 		for (auto &[key, kept] : g_kept)
-			if (kept.parts >> index & 1)
+			if (kept.parts >> index & 1) {
+				kept.leaving = kept.parts;
 				kept.parts = 0;
+			}
 	} else {
 		std::erase_if(g_kept, [&](const auto &item) { return item.second.parts >> index & 1; });
 	}
+	// For good.
+	if (!moves)
+		for (auto &[key, kept] : g_kept)
+			if (kept.leaving >> index & 1)
+				kept.leaving = 0;
 	g_erased++;
 	g_parts[index].generation++;
 	g_parts[index].read = 0;
-	g_parts[index].given_up = false;
+	g_parts[index].given_up = g_parts[index].whole = false;
 }
 
 void free_part(uint32_t index)
@@ -742,7 +752,7 @@ void give_up_sparse(uint64_t frame)
 			break;
 		moved += least->read;
 		empty_part((uint32_t)(least - g_parts), true);
-		least->given_up = true;
+		least->given_up = least->whole = true;
 		g_vertex_totals.given_up++;
 	}
 	for (uint32_t i = 0; i < g_part_count; i++)
@@ -896,6 +906,15 @@ bool kept_there(KeptPlace &place)
 	return true;
 }
 
+bool kept_still(const KeptPlace &place)
+{
+	Part &part = g_parts[place.part];
+	if (!part.words || !part.given_up || !part.whole || part.generation != place.generation + 1)
+		return false;
+	part.frame = gpu_upload_frame();
+	return true;
+}
+
 uint64_t kept_hash(uint32_t address, uint32_t bytes, bool all)
 {
 	static std::vector<Source> one(1);
@@ -959,6 +978,22 @@ void use(Kept &kept, uint64_t frame)
 		part.read += read;
 	}
 	g_vertex_totals.kept++;
+}
+
+// Whether the copy that was given up can be drawn once more: then its parts stay as long as that.
+bool draw_leaving(const Kept &kept, uint64_t frame)
+{
+	if (!kept.leaving)
+		return false;
+	for (uint64_t left = kept.leaving; left; left &= left - 1) {
+		const Part &part = g_parts[std::countr_zero(left)];
+		if (!part.words || !part.given_up || !part.whole)
+			return false;
+	}
+	for (uint64_t left = kept.leaving; left; left &= left - 1)
+		g_parts[std::countr_zero(left)].frame = frame;
+	g_vertex_totals.kept++;
+	return true;
 }
 
 }
@@ -1057,7 +1092,7 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 	if (fresh) {
 		kept.same = kept.changed = 0;
 		kept.contents = 0;
-		kept.parts = 0;
+		kept.parts = kept.leaving = 0;
 		kept.used = 0;
 		kept.retry = 0;
 		kept.round = 0;
@@ -1087,13 +1122,20 @@ bool vertex_streams_make(const uint32_t *registers, const std::vector<VertexAttr
 		return true;
 	}
 	const bool waits = !fixed.empty() && kept.retry > frame;
-	if (waits && !streamed_quick())
-		return false;
+	// What isn't here yet is drawn from its last copy: it was in the picture, and would be gone till the disk has it.
+	const bool same_as_last = !fixed.empty() && kept.contents == contents;
+	if (waits && !streamed_quick()) {
+		streams = &kept.streams;
+		return same_as_last && draw_leaving(kept, frame);
+	}
 	bool later = false;
 	for (const Fixed &item : fixed)
 		later |= streamed_later(g_read_from[item.buffer] + item.begin, item.bytes);
-	if (later)
-		return false;
+	if (later) {
+		streams = &kept.streams;
+		return same_as_last && draw_leaving(kept, frame);
+	}
+	kept.leaving = 0;
 	for (const Fixed &item : fixed) {
 		const uint32_t read = streamed_read(item.buffer, g_read_from[item.buffer] + item.begin, item.bytes);
 		if (!read)

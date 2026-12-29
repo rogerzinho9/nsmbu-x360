@@ -47,6 +47,14 @@ uint32_t g_shown;
 std::atomic<uint64_t> g_frames{ 0 };
 uint64_t g_surface_copies_skipped;
 bool g_trace;
+// The last picture stays on the screen (guest_memory_picture_held).
+bool g_held;
+
+// At once for a new scene: some of what it draws first is drawn only once.
+bool skips()
+{
+	return g_held && (g_held = guest_memory_picture_held());
+}
 
 // GX2Surface, at the start of a colour buffer and a depth buffer.
 enum : uint32_t {
@@ -107,11 +115,15 @@ void run_main_loop()
 void draw(const uint32_t *registers, uint32_t primitive, uint32_t count, uint32_t index_type, uint32_t index_address,
 	uint32_t base_vertex, uint32_t instances)
 {
+	if (skips())
+		return;
 	latte_draw(&g_device, registers, primitive, count, index_type, index_address, base_vertex, instances);
 }
 
 void clear_color(const uint32_t *, uint32_t color_buffer, const float rgba[4])
 {
+	if (skips())
+		return;
 	if (RenderSurface *const surface = color_surface(color_buffer)) {
 		if (g_trace)
 			LOG("[trace] clear %08X to %.2f %.2f %.2f %.2f", (unsigned)surface->address, rgba[0], rgba[1], rgba[2], rgba[3]);
@@ -122,7 +134,7 @@ void clear_color(const uint32_t *, uint32_t color_buffer, const float rgba[4])
 void clear_depth_stencil(const uint32_t *, uint32_t depth_buffer, float depth, uint32_t stencil, uint32_t flags)
 {
 	// The stencil alone isn't done: a clear writes both.
-	if (!(flags & CLEAR_DEPTH))
+	if (skips() || !(flags & CLEAR_DEPTH))
 		return;
 	const float value[4] = { depth };
 	if (RenderSurface *const surface = surface_at(depth_buffer, ld32(depth_buffer + SURFACE_IMAGE), 0, true))
@@ -145,7 +157,7 @@ void copy_surface(
 			return;
 		}
 	}
-	if (!from || source_level || source_slice || level || slice) {
+	if (skips() || !from || source_level || source_slice || level || slice) {
 		g_surface_copies_skipped++;
 		return;
 	}
@@ -201,11 +213,47 @@ void trim(bool memory_short)
 	guest_memory_trimmed();
 }
 
+// Lets go of all the renderer can make again.
+void let_go_of_all()
+{
+	constexpr uint32_t TIMEOUT_MS = 500;
+	if (!NT_SUCCESS(xsdk_gpu_wait(xsdk_gpu_fence(), TIMEOUT_MS)))
+		return;
+	texture_cache_empty();
+	latte_texture_forget_encoded();
+	vertex_stream_empty();
+	targets_trim(true);
+}
+
+// While the picture is held nothing is drawn, so nothing takes memory: the screen keeps the last one. The game goes on, a
+// frame of its own at a time.
+bool held_frame()
+{
+	constexpr uint32_t FRAME_MS = 16;
+	if (!guest_memory_picture_held()) {
+		g_held = false;
+		return false;
+	}
+	if (!g_held) {
+		g_held = true;
+		// This frame was drawn whole, and is shown.
+		targets_present(g_shown ? targets_find(g_shown) : nullptr);
+	}
+	guest_memory_short();
+	let_go_of_all();
+	trim(true);
+	render::note_host_present();
+	std::this_thread::sleep_for(std::chrono::milliseconds(FRAME_MS));
+	return true;
+}
+
 void swap()
 {
 	// The game's next frame waits for this count. All of this one is read by now, so it needn't wait for the GPU too.
 	debug_stage(STAGE_COMMANDS);
 	const uint64_t frame = ++g_frames;
+	if (held_frame())
+		return;
 	const auto begin = std::chrono::steady_clock::now();
 	targets_present(g_shown ? targets_find(g_shown) : nullptr);
 	debug_panel_end_frame((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -294,15 +342,9 @@ render::Backend make_backend()
 
 void x360_render_idle()
 {
-	constexpr uint32_t TIMEOUT_MS = 500;
 	if (!guest_memory_asked() || !g_frames.load())
 		return;
-	if (NT_SUCCESS(xsdk_gpu_wait(xsdk_gpu_fence(), TIMEOUT_MS))) {
-		texture_cache_empty();
-		latte_texture_forget_encoded();
-		vertex_stream_empty();
-		targets_trim(true);
-	}
+	let_go_of_all();
 	guest_memory_trimmed();
 }
 

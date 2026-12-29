@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <unordered_map>
 
 #include "../../src/render/vertex_stream.cpp"
 
@@ -43,7 +44,18 @@ bool guest_memory_is_on_demand() { return true; }
 static uint32_t g_file;
 uint32_t streamed_read(uint32_t, uint32_t address, uint32_t) { return g_file + address - X360_STREAMED_BASE; }
 void streamed_done() {}
-bool streamed_later(uint32_t, uint32_t) { return false; }
+// The disk: with g_slow, what is asked for is there 5 frames later, for 3.
+static bool g_slow;
+static std::unordered_map<uint32_t, uint64_t> g_asked_at;
+bool streamed_later(uint32_t address, uint32_t)
+{
+	if (!g_slow)
+		return false;
+	uint64_t &asked = g_asked_at[address];
+	if (!asked || g_test_frame >= asked + 8)
+		asked = g_test_frame;
+	return g_test_frame < asked + 5;
+}
 bool streamed_quick() { return true; }
 extern "C" {
 volatile uint32_t *xsdk_gpu_alloc(uint32_t bytes)
@@ -132,6 +144,45 @@ static bool ranges_apart(uint32_t *registers, const std::vector<VertexAttribute>
 	return true;
 }
 
+// What was in the picture stays there while the parts are put in order, however long the disk takes.
+static bool stays_drawn(uint32_t *registers, const std::vector<VertexAttribute> &attributes, const std::vector<uint8_t> &inputs,
+	const uint8_t *guest, const Model *models, uint32_t &given_up)
+{
+	static bool shown[MODELS];
+	std::deque<Read> reads;
+	g_slow = true;
+	(void)vertex_stream_totals();
+	for (uint32_t frame = 0; frame < 3000; frame++) {
+		for (uint32_t i = 0; i < 650; i++) {
+			const uint32_t which = i < 300 ? i * 20 : (frame / 20 * 350 + i * 7) % MODELS;
+			if (i < 300 ? i * 4 > frame : which % 20 == 0)
+				continue;
+			const Model &model = models[which];
+			registers[ATTRIBUTE_BUFFERS] = X360_STREAMED_BASE + model.at;
+			registers[ATTRIBUTE_BUFFERS + 1] = model.count * STRIDE - 1;
+			const VertexStreams *streams = nullptr;
+			if (vertex_streams_make(registers, attributes, inputs, { 0, model.count }, 1, streams)) {
+				reads.push_back({ g_test_frame, streams->streams[0].address, model.at, model.count * STRIDE });
+				shown[which] |= i < 300;
+			} else if (i < 300 && shown[which]) {
+				printf("wrong: frame %u: model %u is gone from the picture\n", frame, which);
+				return false;
+			}
+		}
+		given_up += vertex_stream_totals().given_up;
+		vertex_stream_trim(false);
+		g_test_frame++;
+		for (; !reads.empty() && reads.front().frame + 2 <= g_test_frame; reads.pop_front())
+			if (memcmp((void *)(uintptr_t)reads.front().address, guest + reads.front().from, reads.front().bytes)) {
+				printf("wrong: frame %u: other vertices\n", frame);
+				return false;
+			}
+		g_block_used = 0;
+	}
+	g_slow = false;
+	return true;
+}
+
 int main()
 {
 	srand(1);
@@ -197,9 +248,11 @@ int main()
 	registers[ATTRIBUTE_BUFFERS] = X360_STREAMED_BASE;
 	registers[ATTRIBUTE_BUFFERS + 1] = (1 << 20) - 1;
 	good = good && quick_as_slow() && ranges_apart(registers, attributes, inputs, guest);
+	uint32_t moved = 0;
+	good = good && stays_drawn(registers, attributes, inputs, guest, models, moved) && moved;
 	const uint32_t each = copied / (FRAMES / 2);
 	good = good && most <= 24 << 20 && each < 60 && given_up;
-	printf("%s: kept vertices, %u reads by the GPU, %u MB at most, %u of 650 draws copied a frame, %u parts given up\n",
-		good ? "PASS" : "FAIL", checked, most >> 20, each, given_up);
+	printf("%s: kept vertices, %u reads by the GPU, %u MB at most, %u of 650 draws copied a frame, %u and %u parts given up\n",
+		good ? "PASS" : "FAIL", checked, most >> 20, each, given_up, moved);
 	return !good;
 }
