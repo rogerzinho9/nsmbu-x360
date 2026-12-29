@@ -83,7 +83,8 @@ sozinhas, ocupavam 22 MB. `gpu_pool.cpp` divide cada página em blocos de 4 KB, 
 
 **Sem memória, a imagem para.** O jogo descompacta uma fase inteira, até 61 MB, com o mapa ainda na tela, e cada quadro do
 mapa tomava de volta o que o renderer tinha soltado. Quando a espera por espaço passa de 100 ms, a última imagem fica na
-tela, nada é desenhado e o renderer solta tudo o que pode refazer (`guest_memory_picture_held`), até a próxima cena.
+tela, nada é desenhado e o renderer solta tudo o que pode refazer (`guest_memory_picture_held`), até a próxima cena
+ou até o jogo passar 1 s pedindo menos de 1 MB.
 
 **No console, um bloco grande só ganha memória onde é tocado.** O jogo zera ou nem usa boa parte do que pede. A falha do
 primeiro acesso chega a `src/fault_log.c`, e `guest_memory_touch` dá memória a até 64 KB em volta. O kernel não falha assim,

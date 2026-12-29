@@ -47,11 +47,12 @@ Como no port de New Super Mario Bros. Wii para o Xbox 360:
 | A | pular | confirmar |
 | B | bolha (vários jogadores) | voltar; no mapa, abre os itens |
 | X | correr, bola de fogo | o mesmo que B |
-| Y | correr, bola de fogo | olhar o mapa |
-| LB, RB | girar | |
+| Y | correr, bola de fogo | |
+| LB | girar | no mapa, "Ver Mapa": a visão de cima |
+| RB | girar | |
 | LT, RT, analógico direito | inclinar | |
-| Start | pausar | menu |
-| Back | | no mapa, a visão de cima |
+| Start | pausar | menu; no "Ver Mapa", zoom |
+| Back | | no "Ver Mapa", zoom |
 
 Só o controle do 360 é usado: o jogo não pergunta mais se é com Wii Remote ou GamePad, nem espera pelo aviso sobre eles na
 abertura. Os ícones do controle dentro do jogo ficam nos arquivos do jogo, que não vêm neste repositório.

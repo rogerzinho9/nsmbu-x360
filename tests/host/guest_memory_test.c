@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int32_t NTSTATUS;
@@ -62,7 +63,12 @@ static NTSTATUS MmQueryStatistics(MM_QUERY_STATISTICS_RESULT *statistics)
 	statistics->title.available_pages = (uint32_t)(TITLE_PAGES - given_pages - held_pages - cache_pages);
 	return 0;
 }
-static void KeQuerySystemTime(uint64_t *time) { *time = 0; }
+static void KeQuerySystemTime(uint64_t *time)
+{
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	*time = (uint64_t)now.tv_sec * 10000000 + (uint64_t)now.tv_nsec / 100;
+}
 static void RtlInitializeCriticalSection(RTL_CRITICAL_SECTION *section)
 {
 	pthread_mutexattr_t recursive;
@@ -149,19 +155,41 @@ static void *play(void *argument)
 	return NULL;
 }
 
-// The renderer shows no frame for a while, and makes room only then.
+static volatile bool held_all_along, held_for_spare;
+// The renderer shows no frame for a while, and makes room only then. The picture must be held for as long as that takes,
+// but not in the first 300 ms, when what is asked for is there and only room to spare is waited for.
 static void *render_late(void *argument)
 {
 	(void)argument;
-	enum { LATE_MS = 900 };
+	enum { LATE_MS = 3300, SPARE_MS = 250, HELD_BY_MS = 700, STEP_MS = 10 };
 	while (!guest_memory_asked())
 		usleep(1000);
-	usleep(LATE_MS * 1000);
+	held_all_along = true;
+	for (uint32_t ms = 0; ms < LATE_MS; ms += STEP_MS) {
+		usleep(STEP_MS * 1000);
+		const bool held = guest_memory_picture_held();
+		held_all_along &= held || ms < HELD_BY_MS;
+		held_for_spare |= held && ms < SPARE_MS;
+	}
 	held_pages = 0;
 	guest_memory_trimmed();
 	return NULL;
 }
 static void give_cache_back(void) { cache_pages = 0; }
+
+// The course has begun: it asks for a page now and then, which must not keep its picture off the screen.
+static bool goes_on(void)
+{
+	enum { BASE = 0x24000000, BYTES = 8 << 20, FOR_MS = 1500, STEP_MS = 10 };
+	guest_heap_block(&faults, BASE, HEADER, BYTES);
+	for (uint32_t ms = 0; ms < FOR_MS && guest_memory_picture_held(); ms += STEP_MS) {
+		guest_memory_give(BASE + 0x1000 + ms / STEP_MS * 4096, 4096);
+		usleep(STEP_MS * 1000);
+	}
+	const bool on = !guest_memory_picture_held();
+	guest_heap_release(BASE, BYTES + 0x2000);
+	return on;
+}
 
 // A course of 24 MB comes in with 8 MB free: 8 more are the map's cache's, and the rest the renderer's.
 static bool runs_short(void)
@@ -175,11 +203,13 @@ static bool runs_short(void)
 	pthread_create(&renderer, NULL, render_late, NULL);
 	for (uint32_t at = 0; at < BYTES; at += 4096)
 		*word(BASE + HEADER + at) = at;
-	// It took long enough for the picture to be held, which a new scene ends.
-	bool good = !cache_pages && !held_pages && guest_memory_picture_held();
+	pthread_join(renderer, NULL);
+	bool good = !cache_pages && !held_pages && held_all_along && !held_for_spare && guest_memory_picture_held() && goes_on();
+	// A new scene ends it at once.
+	picture_held = 1;
+	last_given = now_ms();
 	guest_memory_new_scene();
 	good &= !guest_memory_picture_held();
-	pthread_join(renderer, NULL);
 	for (uint32_t at = 0; at < BYTES; at += 4096)
 		good &= *word(BASE + HEADER + at) == at;
 	guest_heap_release(BASE, BYTES + 0x2000);

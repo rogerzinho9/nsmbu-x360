@@ -148,10 +148,11 @@ enum { LOW_KB = 12 << 10, ROOM_KB = 4 << 10, WAIT_MS = 10, WAITS_MOST = 30, REST
 	// Without this much more than is asked for the game ends, so that is waited for far longer than for room to spare.
 	MUST_KB = 512, MUST_WAITS = 500,
 	// Idle pages go back well before memory is short, but not over and over: a course's end leaves 25 to 80 MB of them.
-	// The picture stops after this many waits, till no page was given for this long.
-	HOLD_WAITS = 10, HOLD_MS = 3000,
+	// The picture stops after this many waits for what must be had, till the game took less than HOLD_PAGES for this long: a
+	// course that has begun asks for a few now and then.
+	HOLD_WAITS = 10, HOLD_MS = 1000, HOLD_PAGES = 256,
 	EARLY_KB = 64 << 10, EARLY_LEAST = 1024, EARLY_MS = 1000 };
-static volatile uint32_t room_asked, picture_held, last_given;
+static volatile uint32_t room_asked, picture_held, last_given, given_since;
 // The renderer's thread, which can't wait for itself.
 static volatile uint32_t trimming_thread;
 
@@ -234,8 +235,11 @@ static void ask_room(uint32_t first, uint32_t end)
 		return;
 	uint32_t waits = 0;
 	for (; free < needed_kb && waits < (free < must_kb ? MUST_WAITS : WAITS_MOST); waits++) {
-		if (waits == HOLD_WAITS && !picture_held) {
+		if (picture_held)
 			last_given = now_ms();
+		if (waits >= HOLD_WAITS && free < must_kb && !picture_held) {
+			last_given = now_ms();
+			given_since = 0;
 			picture_held = 1;
 			xsdk_log_write("memory: the picture is held, %u KB free", (unsigned)free);
 		}
@@ -275,8 +279,10 @@ static bool give_memory(uint32_t first, uint32_t count)
 		}
 	}
 	pages_with_memory += count;
-	if (picture_held)
+	if (picture_held && (given_since += count) >= HOLD_PAGES) {
+		given_since = 0;
 		last_given = now_ms();
+	}
 	return true;
 }
 
