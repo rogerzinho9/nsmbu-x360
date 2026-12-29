@@ -53,6 +53,43 @@ static uint32_t next()
 	return seed >> 4;
 }
 
+// The view goes over the map: every frame draws things that aren't here. None may wait for the disk, and all must come, with
+// room for all of them or for a quarter.
+static bool pan(uint32_t bytes_of_file, uint32_t memory)
+{
+	constexpr uint32_t THINGS = 40, BYTES = 200000;
+	g_most = memory;
+	streamed_give_back();
+	uint32_t waits = 0, frames = 0, came = 0;
+	for (uint32_t i = 0; i < OPENING_FRAMES; i++)
+		streamed_end_frame(false, true);
+	for (uint32_t view = 0; view < 30; view++) {
+		std::vector<uint32_t> things;
+		for (uint32_t i = 0; i < THINGS; i++)
+			things.push_back(X360_STREAMED_BASE + next() % ((bytes_of_file - BYTES) / 4) * 4);
+		for (uint32_t frame = 0; frame < 3000 && !things.empty(); frame++, frames++) {
+			std::erase_if(things, [&](uint32_t address) {
+				if (streamed_later(address, BYTES))
+					return false;
+				const std::unique_lock<std::mutex> lock(g_mutex);
+				const uint32_t offset = address - X360_STREAMED_BASE;
+				for (uint32_t number = offset / BLOCK_BYTES; number <= (offset + BYTES - 1) / BLOCK_BYTES; number++) {
+					const Block *const block = find(number);
+					waits += !block || block->state != READY;
+				}
+				came++;
+				return true;
+			});
+			// Always something new at the view's edge.
+			streamed_later(X360_STREAMED_BASE + next() % ((bytes_of_file - BYTES) / 4) * 4, 4000);
+			streamed_end_frame(false, true);
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+		}
+	}
+	printf("view over the map, %u KB: %u of %u came, %u would wait, %u frames\n", memory >> 10, came, 30 * THINGS, waits, frames);
+	return came == 30 * THINGS && !waits;
+}
+
 int main(int count, char **arguments)
 {
 	if (count < 2)
@@ -81,6 +118,29 @@ int main(int count, char **arguments)
 	bool good = true;
 	uint32_t left = 0, frames_left = 0;
 	uint32_t near = 0, came = 0, asked = 0;
+	good &= pan(WORDS * 4, 16 << 20);
+	good &= pan(WORDS * 4, 2 << 20);
+	streamed_took_later();
+	// Short of memory while the disk is at it: the frame's end doesn't wait, and the memory goes back all the same.
+	{
+		uint32_t freed = 0;
+		for (uint32_t i = 0; i < 200; i++) {
+			g_most = 16 << 20;
+			streamed_later(X360_STREAMED_BASE + next() % (WORDS - 60000) * 4, 200000);
+			for (uint32_t frame = 0; frame < 5000; frame++, std::this_thread::sleep_for(std::chrono::microseconds(100))) {
+				streamed_end_frame(true, true);
+				const std::unique_lock<std::mutex> lock(g_mutex);
+				if (!g_memory) {
+					freed++;
+					break;
+				}
+				g_changed.notify_all();
+			}
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
+		}
+		printf("memory given back %u of 200 times\n", freed);
+		good &= freed == 200;
+	}
 	// Another thread is short of memory at any time.
 	std::thread([] {
 		for (;;) {
@@ -110,17 +170,19 @@ int main(int count, char **arguments)
 			came += ready;
 			asked += round < 40000;
 		}
-		// The map comes and goes: what its last visit read is read again. Something left for later comes, or is waited for.
+		// The map comes and goes: what its last visit read is read again. Something left for later comes, if only once the list
+		// of what the map starts with is written.
 		if (round % 1000 == 990)
 			streamed_prepare();
 		if (round % 50 == 7) {
 			const uint32_t later = X360_STREAMED_BASE + next() % (WORDS - 60000) * 4;
+			constexpr uint32_t LONGEST = 50000;
 			uint32_t frames = 0;
-			for (; frames < 100 && streamed_later(later, 200000); frames++) {
+			for (; frames < LONGEST && streamed_later(later, 200000); frames++) {
 				streamed_end_frame(false, true);
 				std::this_thread::sleep_for(std::chrono::microseconds(100));
 			}
-			good &= frames < 100;
+			good &= frames < LONGEST;
 			left += frames > 0;
 			frames_left += frames;
 			if (streamed_took_later() != (frames > 0))

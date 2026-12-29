@@ -19,7 +19,7 @@ enum { STREAMED_INDICES = 16, STREAMED_TEXTURE = 17, STREAMED_SLOTS = 18 };
 uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes);
 // Whether what needs these bytes is left for a later frame, as they aren't here: then the thread that reads gets them before
 // anything else, and nothing has to stop the picture for them. In a map's first frames the answer is no, and streamed_read
-// waits: there is no picture yet. It is also no if they would never come.
+// waits: there is no picture yet. It is also no if there is no memory for them.
 bool streamed_later(uint32_t address, uint32_t bytes);
 // Whether that said yes since the last call.
 bool streamed_took_later();

@@ -30,9 +30,12 @@ constexpr uint32_t FILE_BLOCKS_MOST = 4096, URGENT_MOST = 256, NONE = UINT32_MAX
 // the map isn't there any more, and all of it goes back.
 constexpr uint32_t OLD_FRAMES = 600, GONE_FRAMES = 300;
 constexpr uint32_t PAUSE_MS = 2;
-// In frames with the map: those that wait for what they draw, those whose blocks the next visit reads first, and how many
-// in a row may leave something for later before one waits after all.
-constexpr uint32_t OPENING_FRAMES = 20, FIRST_FRAMES = 90, LATER_MOST = 45;
+// In frames with the map: those that wait for what they draw, and those whose blocks the next visit reads first.
+constexpr uint32_t OPENING_FRAMES = 20, FIRST_FRAMES = 90;
+// After this many in a row that left something for later, blocks may be taking each other's places: for some frames then
+// only the first draw left has its own read, and so each comes in its turn. None waits: the view going over other worlds
+// leaves something in every frame, and a frame that waited for all of it stopped the picture for up to 2 s.
+constexpr uint32_t LATER_MOST = 240, ALONE_FRAMES = 60;
 // A read that takes this long is logged, the first many of them.
 constexpr uint32_t SLOW_MS = 300, SLOW_LOGGED_MOST = 40;
 constexpr uint32_t SUM_STEP = 0x9E3779B1, TRIES_MOST = 4, WRONG_LOGGED_MOST = 40;
@@ -59,6 +62,8 @@ uint8_t *g_memory;
 uint8_t *g_landing;
 uint32_t g_block_count, g_frame, g_last_read, g_center, g_waiting;
 bool g_center_known, g_loading_ahead;
+// The memory goes back once what is being read is there: nothing more is, but for what is waited for.
+bool g_giving;
 // Blocks asked for ahead of their use, first and past the last.
 uint32_t g_wanted, g_wanted_end;
 Block g_blocks[BLOCKS_MOST];
@@ -215,7 +220,7 @@ void want_world(uint32_t number)
 // The next block to read, its place, and whether a draw needs it. False if there is none, or no place for it.
 bool next_block(uint32_t &number, Block *&to, bool &urgent)
 {
-	if (!g_memory)
+	if (!g_memory || (g_giving && !g_waiting))
 		return false;
 	to = place();
 	if (!to)
@@ -357,6 +362,7 @@ void read_blocks()
 // Once nobody reads into them or from them.
 void free_blocks(std::unique_lock<std::mutex> &lock)
 {
+	g_giving = false;
 	if (!g_memory)
 		return;
 	g_center_known = false;
@@ -550,7 +556,7 @@ bool streamed_later(uint32_t address, uint32_t bytes)
 	const uint32_t offset = address - X360_STREAMED_BASE;
 	const uint32_t first = offset / BLOCK_BYTES, end = std::min((offset + bytes - 1) / BLOCK_BYTES + 1, g_file_blocks);
 	std::unique_lock<std::mutex> lock(g_mutex);
-	if (g_shown < OPENING_FRAMES || g_later_frames >= LATER_MOST)
+	if (g_shown < OPENING_FRAMES)
 		return false;
 	g_last_read = g_frame;
 	find_memory();
@@ -558,6 +564,13 @@ bool streamed_later(uint32_t address, uint32_t bytes)
 		return false;
 	bool later = false;
 	for (uint32_t number = first; number < end; number++) {
+		const Block *const block = find(number);
+		later |= !block || block->state != READY;
+	}
+	const bool alone = later && g_later_frames >= LATER_MOST;
+	if (alone && !g_later_now)
+		std::erase_if(g_urgent, [=](uint32_t number) { return number < first || number >= end; });
+	for (uint32_t number = first; number < end && !(alone && g_later_now); number++) {
 		asked_for(number);
 		Block *const block = find(number);
 		if (block)
@@ -566,7 +579,6 @@ bool streamed_later(uint32_t address, uint32_t bytes)
 			want(number);
 			missed(number);
 		}
-		later |= !block || block->state != READY;
 	}
 	if (later) {
 		g_later_now = g_took_later = true;
@@ -665,11 +677,19 @@ void streamed_end_frame(bool memory_short, bool map_drawn)
 	} else if (++g_absent == GONE_FRAMES) {
 		g_shown = 0;
 	}
-	g_later_frames = g_later_now ? g_later_frames + 1 : 0;
+	g_later_frames = g_later_now ? (g_later_frames + 1) % (LATER_MOST + ALONE_FRAMES) : 0;
 	g_later_now = false;
-	if (!g_memory || (!memory_short && (g_shown || g_frame - g_last_read < GONE_FRAMES)))
+	const bool gave = std::exchange(g_giving, false);
+	if (!g_memory || (!memory_short && (g_shown || g_frame - g_last_read < GONE_FRAMES))) {
+		if (gave)
+			g_changed.notify_all();
 		return;
-	free_blocks(lock);
+	}
+	// The picture doesn't stop for the disk: a frame on, that read is done.
+	if (g_loading_ahead)
+		g_giving = true;
+	else
+		free_blocks(lock);
 }
 
 void streamed_give_back()

@@ -89,7 +89,8 @@ anterior saem antes de os novos serem feitos (`targets_get`), 6 MB entre o mapa 
 da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x40000000 são nomes para os bytes desse arquivo
 (`streamed_data.cpp`). Uma thread lê todos, na ordem: o que um desenho espera, o que a última visita ao mapa usou primeiro
 (a leitura começa quando a cena do mapa é criada), a geometria do mundo atual, a dos outros já vistos. Depois da abertura, um
-desenho cujos dados ainda não chegaram fica para um quadro seguinte, em vez de parar a imagem.
+desenho cujos dados ainda não chegaram fica para um quadro seguinte, em vez de parar a imagem. Nenhum quadro espera o disco,
+por mais que a vista ande: passeando pelos outros mundos, um que esperava por tudo parava a imagem por até 2 s.
 O que o mapa usa primeiro fica em `worlds.gpu.first`, ao lado do arquivo, para a primeira visita depois de ligar o jogo. Pode
 ser apagado: o jogo o refaz.
 Enquanto o mapa carrega, o renderizador não tem quase nada a fazer. `map_textures_step` usa esse tempo para fazer as texturas

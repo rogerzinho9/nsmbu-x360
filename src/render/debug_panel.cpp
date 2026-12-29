@@ -127,11 +127,11 @@ void log_slow(uint64_t spent)
 	if (spent >= SLOW && logged < LOGGED_MOST) {
 		logged++;
 		const auto ms = [&](DebugStage stage) { return (unsigned)((double)(g_debug_stages[stage] - stages[stage]) / TICKS_PER_MS); };
-		LOG("[x360] slow frame, %u ms: waiting for the game %u, shaders %u, textures %u, buffers %u, vertices %u, drawing %u; "
+		LOG("[x360] slow frame, %u ms: waiting for the game %u, shaders %u, textures %u, buffers %u, vertices %u, drawing %u, commands %u, ending %u; "
 			"%u of it reading textures", (unsigned)(spent / 1000000), (unsigned)((g_debug_waited_for_game - waited) / 1000000),
 			ms(STAGE_ATTRIBUTES) + ms(STAGE_SHADERS) + ms(STAGE_LIGHTS), ms(STAGE_TEXTURES), ms(STAGE_TARGETS),
 			ms(STAGE_INDICES) + ms(STAGE_VERTICES), ms(STAGE_STATES) + ms(STAGE_CONSTANTS) + ms(STAGE_DRAW),
-			(unsigned)((double)(g_debug_reads - reads) / TICKS_PER_MS));
+			ms(STAGE_COMMANDS), ms(STAGE_SHOW), (unsigned)((double)(g_debug_reads - reads) / TICKS_PER_MS));
 	}
 	std::copy_n(g_debug_stages, STAGE_COUNT, stages);
 	waited = g_debug_waited_for_game;
