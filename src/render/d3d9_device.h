@@ -29,6 +29,8 @@ typedef void (*D3D9ShaderReady)(void);
 
 typedef struct {
 	D3D9RenderStates states;
+	// Goes up each time states are given, so who gave the last ones can tell that they still are what is set.
+	uint32_t states_given;
 	uint32_t width, height;
 	// Colour targets drawn to at once, for whoever sets more than the one d3d9_begin_scene does.
 	uint32_t targets;

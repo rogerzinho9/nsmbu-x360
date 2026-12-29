@@ -91,7 +91,13 @@ EDITS = {
                            "        }\n"
                            "    }\n"),
                           (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "guest_memory.h"\n')],
-    "src/core/threads.cpp": [(r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "x360_math.h"\n'),
+    "src/core/threads.cpp": [(r"    static std::once_flag tick;\n",
+                              "    // call_once takes a lock each time in this C++ library.\n    static std::atomic<bool> ticks;\n"
+                              "    static std::once_flag tick;\n    if (!ticks.load(std::memory_order_acquire))\n"),
+                             (r"        if \(env::WATCH_MEM\(\)\) std::thread\(mem_watch_thread\)\.detach\(\);\n",
+                              "        if (env::WATCH_MEM()) std::thread(mem_watch_thread).detach();\n"
+                              "        ticks.store(true, std::memory_order_release);\n"),
+                             (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "x360_math.h"\n'),
                              (r"\(\(unsigned __int128\)ns \* kTicksPerSec / 1000000000ull\)",
                               "x360_mul_div(ns, kTicksPerSec, 1000000000ull)"),
                              (r"\(\(unsigned __int128\)t \* 1000000000ull / timebase::kTicksPerSec\)",
@@ -123,24 +129,56 @@ EDITS = {
 # PC's renderer and its profiler to know.
 EDITS["src/gx2/gx2_core.cpp"] += [
     (r"static void enqueue\(Op op, const uint32\* payload, uint32 n\) \{.*?\n\}\n(?=static|\n|enum)",
-     '''static std::vector<uint32> g_q_gathered;
-static std::mutex g_q_gathered_mutex;
+     '''// For the few instructions of a command: a mutex takes some hundred, and there are ten thousand commands a frame.
+struct ShortLock {
+    std::atomic<uint32>& taken;
+    explicit ShortLock(std::atomic<uint32>& t) : taken(t) {
+        for (uint32 tries = 1; taken.exchange(1, std::memory_order_acquire); tries++)
+            // The one that has it may be waiting for room, or for this very core.
+            if (tries % 64 == 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    ~ShortLock() { taken.store(0, std::memory_order_release); }
+};
+static constexpr size_t kGatheredWords = 1024;
+static uint32 g_q_gathered[kGatheredWords];
+static size_t g_q_gathered_count;
+static std::atomic<uint32> g_q_gathered_taken;
 static uint32 g_q_last = OP_NOP;
-constexpr size_t kGatheredWords = 1024;
+static std::atomic<bool> g_q_started;
 
 static void enqueue(Op op, const uint32* payload, uint32 n) {
-    static std::once_flag once;
-    std::call_once(once, [] { std::thread(render_thread_main).detach(); });
-    std::lock_guard<std::mutex> gathered(g_q_gathered_mutex);
+    // call_once takes a lock each time in this C++ library.
+    if (__builtin_expect(!g_q_started.load(std::memory_order_acquire), 0)) {
+        static std::once_flag once;
+        std::call_once(once, [] { std::thread(render_thread_main).detach(); });
+        g_q_started.store(true, std::memory_order_release);
+    }
+    ShortLock gathered(g_q_gathered_taken);
     g_q_last = op;
-    g_q_gathered.push_back(op | (n << 8));
-    g_q_gathered.insert(g_q_gathered.end(), payload, payload + n);
     const bool waits = op == OP_FLUSH || op == OP_DRAW_DONE || op == OP_SWAP || op == OP_FENCE || op == OP_COPY_TO_SCAN;
-    if (!waits && g_q_gathered.size() < kGatheredWords) return;
+    const uint32 header = op | (n << 8);
+    const bool fits = g_q_gathered_count + 1 + n <= kGatheredWords;
+    if (fits) {
+        uint32* const to = &g_q_gathered[g_q_gathered_count];
+        to[0] = header;
+        for (uint32 i = 0; i < n; i++) to[i + 1] = payload[i];
+        g_q_gathered_count += 1 + n;
+        if (!waits) return;
+    }
     std::unique_lock<std::mutex> lk(g_q_mutex);
     g_q_space_cv.wait(lk, [] { return g_q_pending.size() <= kQResumeWords; });
-    g_q_pending.insert(g_q_pending.end(), g_q_gathered.begin(), g_q_gathered.end());
-    g_q_gathered.clear();
+    g_q_pending.insert(g_q_pending.end(), g_q_gathered, g_q_gathered + g_q_gathered_count);
+    g_q_gathered_count = 0;
+    if (!fits) {
+        if (!waits && 1 + n <= kGatheredWords / 2) {
+            g_q_gathered[0] = header;
+            for (uint32 i = 0; i < n; i++) g_q_gathered[i + 1] = payload[i];
+            g_q_gathered_count = 1 + n;
+        } else {
+            g_q_pending.push_back(header);
+            g_q_pending.insert(g_q_pending.end(), payload, payload + n);
+        }
+    }
     g_swaps_queued += op == OP_SWAP;
     if (g_q_waiting) g_q_cv.notify_one();
 }
@@ -159,7 +197,7 @@ static void enqueue(Op op, const uint32* payload, uint32 n) {
     # it reads none of the game's memory: the game goes on when the render thread gets to it, not after the GPU's picture.
     (r"HLE\(gx2, GX2DrawDone\) \{\n    BlockingScope b;\n",
      '''static bool only_swap_left() {
-    std::lock_guard<std::mutex> gathered(g_q_gathered_mutex);
+    ShortLock gathered(g_q_gathered_taken);
     return g_render_thread && g_q_last == OP_SWAP;
 }
 static void wait_for_swap() {
@@ -281,7 +319,8 @@ EDITS["src/gx2/gx2_core.cpp"] += [
     (r"static void enqueue\(Op op, const uint32\* payload, uint32 n\) \{\n",
      '''static std::atomic<bool> g_swap_waited_later;
 void finish_last_frame() {
-    if (!g_swap_waited_later.load()) return;
+    // The game's own thread sets it.
+    if (!g_swap_waited_later.load(std::memory_order_relaxed)) return;
     {
         std::unique_lock<std::mutex> lk(g_q_mutex);
         while (g_swaps_reached < g_swaps_queued && !threads::reboot_killing())
@@ -294,9 +333,62 @@ static void enqueue(Op op, const uint32* payload, uint32 n) {
     if (op != OP_INVALIDATE) finish_last_frame();
 '''),
     (r"void emit\(Op op, const uint32\* payload, uint32 n\) \{\n",
-     "void emit(Op op, const uint32* payload, uint32 n) {\n    if (op != OP_INVALIDATE && g_swap_waited_later.load()) {\n"
+     "void emit(Op op, const uint32* payload, uint32 n) {\n    if (op != OP_INVALIDATE && g_swap_waited_later.load(std::memory_order_relaxed)) {\n"
      "        BlockingScope b;\n        finish_last_frame();\n    }\n"),
+    # A thread's own variable is a call into the kernel here. Lists are rarely being recorded when a command comes.
+    (r"static thread_local Recording t_rec;\n",
+     "static thread_local Recording t_rec;\nstatic std::atomic<int> g_recordings;\n"),
+    (r"    if \(t_rec\.start\) \{\n        uint32 bytes = 4 \* \(n \+ 1\);\n",
+     "    if (g_recordings.load(std::memory_order_relaxed) && t_rec.start) {\n        uint32 bytes = 4 * (n + 1);\n"),
+    (r"    t_rec\.start = t_rec\.pos = arg\(c, 0\);\n",
+     "    g_recordings += !t_rec.start;\n    t_rec.start = t_rec.pos = arg(c, 0);\n"),
+    (r"    t_rec = Recording\{\};\n    ret\(c, size\);\n",
+     "    g_recordings -= t_rec.start != 0;\n    t_rec = Recording{};\n    ret(c, size);\n"),
+    (r"    static thread_local std::vector<uint32> buf;\n    buf\.resize\(count \+ 1\);\n",
+     "    uint32 few[17];\n    std::vector<uint32> many;\n    if (count > 16) many.resize(count + 1);\n"
+     "    uint32* const buf = count > 16 ? many.data() : few;\n"),
+    (r"    emit\(OP_SET_REGS, buf\.data\(\), count \+ 1\);\n", "    emit(OP_SET_REGS, buf, count + 1);\n"),
     (r'#include "vsync_pacing\.h"\n', '#include "vsync_pacing.h"\n#include <atomic>\n#include "x360_prefetch.h"\nbool nsmbu_course_goes_on();\n'),
+]
+# Each list of commands begun was held against all those still queued, under locks, for a line in the log.
+EDITS["src/gx2/gx2_core.cpp"] += [
+    (r"static void dl_lease\(uint32_t ea, uint32_t bytes\) \{\n", "static void dl_lease(uint32_t ea, uint32_t bytes) {\n    return;\n"),
+    (r"static void check_dl_race\(uint32_t ea, uint32_t bytes\) \{\n",
+     "static void check_dl_race(uint32_t ea, uint32_t bytes) {\n    return;\n"),
+]
+# A mutex of the game's took three of the host's to lock and two to unlock, and woke its waiters without having any.
+EDITS["src/core/threads.cpp"] += [
+    (r"    std::unordered_map<uint32_t, T\*> map;\n    T\* get\(uint32_t addr\) \{\n        std::lock_guard<std::mutex> lk\(m\);\n"
+     r"        T\*& p = map\[addr\];\n        if \(!p\) p = new T\(\);\n        return p;\n",
+     """    std::unordered_map<uint32_t, T*> map;
+    // The ones used of late, the address and the object in one word.
+    std::atomic<uint64_t> recent[64]{};
+    std::atomic<uint64_t>& place(uint32_t addr) { return recent[(addr >> 2 ^ addr >> 8) % 64]; }
+    T* get(uint32_t addr) {
+        std::atomic<uint64_t>& known = place(addr);
+        const uint64_t there = known.load(std::memory_order_acquire);
+        if (there >> 32 == addr && (uint32_t)there) return (T*)(uintptr_t)(uint32_t)there;
+        std::lock_guard<std::mutex> lk(m);
+        T*& p = map[addr];
+        if (!p) p = new T();
+        known.store((uint64_t)addr << 32 | (uint32_t)(uintptr_t)p, std::memory_order_release);
+        return p;
+"""),
+    (r"        T\*& p = map\[addr\];\n        delete p;\n        p = new T\(\);\n",
+     "        place(addr) = 0;\n        T*& p = map[addr];\n        delete p;\n        p = new T();\n"),
+    (r"    void clear\(\) \{\n        std::lock_guard<std::mutex> lk\(m\);\n        for \(auto& \[a, p\] : map\)",
+     "    void clear() {\n        std::lock_guard<std::mutex> lk(m);\n        for (auto& known : recent) known = 0;\n"
+     "        for (auto& [a, p] : map)"),
+    (r"    const void\* owner = nullptr;\n    int count = 0;\n\};\nstatic ObjTable<HMutex> g_mutexes;",
+     "    const void* owner = nullptr;\n    int count = 0;\n    int waiting = 0;\n};\nstatic ObjTable<HMutex> g_mutexes;"),
+    (r"    park_wait\(lk, mx->cv, \[&\] \{ return mx->owner == nullptr; \}, W_MUTEX, addr\);\n    mx->owner = self;\n",
+     "    if (mx->owner) {\n        mx->waiting++;\n"
+     "        park_wait(lk, mx->cv, [&] { return mx->owner == nullptr; }, W_MUTEX, addr);\n        mx->waiting--;\n    }\n"
+     "    mx->owner = self;\n"),
+    (r"    HMutex\* mx = g_mutexes\.get\(addr\);\n    \{\n        std::lock_guard<std::mutex> lk\(mx->m\);\n        if \(--mx->count > 0\) return;\n"
+     r"        mx->owner = nullptr;\n        mx->count = 0;\n    \}\n",
+     "    HMutex* mx = g_mutexes.get(addr);\n    {\n        std::lock_guard<std::mutex> lk(mx->m);\n        if (--mx->count > 0) return;\n"
+     "        mx->owner = nullptr;\n        mx->count = 0;\n        if (!mx->waiting) return;\n    }\n"),
 ]
 # How long the render thread has nothing to do, for the panel (src/render/debug_panel.h).
 EDITS["src/gx2/gx2_core.cpp"] += [
@@ -387,15 +479,14 @@ EDITS["src/hooks/cs_probe.cpp"] = [
      "namespace gx2 { void finish_last_frame(); }\nextern \"C\" void hook_02994164(Cpu* c) {\n    gx2::finish_last_frame();\n"),
     (r"    interp::begin_course_setup\(\);\n", "    gx2::finish_last_frame();\n    interp::begin_course_setup();\n"),
     (r'#include "core/runtime\.h"\n', '#include "core/runtime.h"\n#include "input_steps.h"\n#include "map_textures.h"\n')]
-# For GX2DrawDone, on the game's own thread: a course or the map, with no other scene to come and no wipe
-# over it.
+# For GX2DrawDone, on the game's own thread: a course, with no other scene to come and no wipe over it. Not the map: it won
+# 0.6 FPS there on the console, and vertices came out torn.
 EDITS["src/mods/sdk/nsmbu.cpp"] = [
     (r"bool scene_transition\(uint32_t creator, uint32_t fader, std::string& err\) \{\n",
      '''bool course_goes_on() {
     std::string err;
     uint32_t now = 0;
-    return t_guest_cpu && scene_now_creator(now, err) && (now == kCreatorCourseTask || now == kCreatorCourseSelect) &&
-        scene_change_open(err);
+    return t_guest_cpu && scene_now_creator(now, err) && now == kCreatorCourseTask && scene_change_open(err);
 }
 
 bool scene_transition(uint32_t creator, uint32_t fader, std::string& err) {

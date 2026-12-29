@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "streamed_data_host.h"
+#include "x360_prefetch.h"
 
 namespace {
 
@@ -47,10 +48,14 @@ FILE *g_file, *g_ahead_file;
 bool g_opened;
 std::atomic<uint32_t> g_reads, g_bytes, g_asked, g_ahead;
 uint32_t g_file_blocks;
+uint64_t g_file_bytes;
 
 std::mutex g_mutex;
 std::condition_variable g_changed;
 uint8_t *g_memory;
+// What the disk writes to. A copy of one block asks for lines ahead, past its end, and those of the next block, taken into
+// the CPU's cache while the disk was still writing it, would stay as they were before.
+uint8_t *g_landing;
 uint32_t g_block_count, g_frame, g_last_read, g_center, g_waiting;
 bool g_center_known, g_loading_ahead;
 // Blocks asked for ahead of their use, first and past the last.
@@ -73,8 +78,11 @@ constexpr uint32_t CASTLE = 1u << 8 | 1u << 9, ALL_WORLDS = 12;
 uint32_t g_drawn_worlds, g_next_worlds;
 // Frames the map was drawn in and, since the last one, those it wasn't.
 uint32_t g_shown, g_absent;
-// The blocks its first frames asked for, and those of the last visit that are read ahead of this one.
-std::bitset<FILE_BLOCKS_MOST> g_first;
+// The blocks the last visit's first frames asked for, those this one's did so far, and those that are read ahead of it.
+std::bitset<FILE_BLOCKS_MOST> g_first, g_first_now;
+// The textures they drew, by address, in order.
+constexpr uint32_t FIRST_TEXTURES_MOST = 1023;
+std::vector<uint32_t> g_first_textures, g_first_textures_now;
 std::vector<uint32_t> g_again;
 bool g_prepared, g_first_to_write;
 // Frames in a row that left something for later.
@@ -116,12 +124,17 @@ bool load(std::unique_lock<std::mutex> &lock, FILE *file, Block *blocks, uint32_
 		blocks[i] = { number + i, g_frame, LOADING };
 	uint8_t *const to = bytes_of(*blocks);
 	const uint32_t bytes = count * BLOCK_BYTES;
+	const uint64_t offset = (uint64_t)number * BLOCK_BYTES, left = g_file_bytes > offset ? g_file_bytes - offset : 0;
+	uint8_t *const landing = g_landing ? g_landing : to;
 	lock.unlock();
 	const auto began = std::chrono::steady_clock::now();
-	const bool found = !fseek(file, (long)(number * BLOCK_BYTES), SEEK_SET);
-	const size_t read = found ? fread(to, 1, bytes, file) : 0;
-	const bool good = found && (read == bytes || !ferror(file));
+	const bool found = !fseek(file, (long)offset, SEEK_SET);
+	const size_t read = found ? fread(landing, 1, bytes, file) : 0;
+	// Less than the file has is a failure too, whatever the disk says of it: zeros would be drawn as vertices.
+	const bool good = found && read >= std::min<uint64_t>(bytes, left);
 	clearerr(file);
+	if (good && landing != to)
+		memcpy(to, landing, read);
 	if (good)
 		memset(to + read, 0, bytes - read);
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
@@ -214,8 +227,8 @@ bool next_block(uint32_t &number, Block *&to, bool &urgent)
 }
 
 // The blocks a map starts with are kept beside its file, so that the first visit after the title is started has them too:
-// the count of the file's blocks, then a bit for each.
-bool first_file(const char *mode, std::bitset<FILE_BLOCKS_MOST> &first)
+// the count of the file's blocks, a bit for each, the count of the textures and their addresses. Older files end before those.
+bool first_file(const char *mode, std::bitset<FILE_BLOCKS_MOST> &first, std::vector<uint32_t> &textures)
 {
 	uint32_t words[1 + FILE_BLOCKS_MOST / 32] = { g_file_blocks };
 	FILE *file = fopen((std::string(streamed_host_file()) + ".first").c_str(), mode);
@@ -228,11 +241,20 @@ bool first_file(const char *mode, std::bitset<FILE_BLOCKS_MOST> &first)
 	if (*mode == 'w') {
 		for (uint32_t i = 0; i < FILE_BLOCKS_MOST; i++)
 			words[1 + i / 32] |= (uint32_t)first.test(i) << i % 32;
-		good = fwrite(words, sizeof words, 1, file) == 1;
+		const uint32_t count = std::min<uint32_t>(textures.size(), FIRST_TEXTURES_MOST);
+		good = fwrite(words, sizeof words, 1, file) == 1 && fwrite(&count, sizeof count, 1, file) == 1 &&
+			fwrite(textures.data(), sizeof textures[0], count, file) == count;
 	} else {
 		good = fread(words, sizeof words, 1, file) == 1 && words[0] == g_file_blocks;
 		for (uint32_t i = 0; good && i < FILE_BLOCKS_MOST; i++)
 			first.set(i, words[1 + i / 32] >> i % 32 & 1);
+		uint32_t count = 0;
+		textures.clear();
+		if (good && fread(&count, sizeof count, 1, file) == 1 && count <= FIRST_TEXTURES_MOST) {
+			textures.resize(count);
+			if (fread(textures.data(), sizeof textures[0], count, file) != count)
+				textures.clear();
+		}
 	}
 	return !fclose(file) && good;
 }
@@ -248,9 +270,10 @@ void read_blocks()
 		if (!next_block(number, to, urgent)) {
 			if (std::exchange(g_first_to_write, false)) {
 				std::bitset<FILE_BLOCKS_MOST> first = g_first, before;
+				std::vector<uint32_t> textures = g_first_textures, textures_before;
 				lock.unlock();
-				if (!first_file("rb", before) || before != first)
-					first_file("wb", first);
+				if (!first_file("rb", before, textures_before) || before != first || textures_before != textures)
+					first_file("wb", first, textures);
 				lock.lock();
 				continue;
 			}
@@ -301,8 +324,12 @@ void free_blocks(std::unique_lock<std::mutex> &lock)
 	g_changed.wait(lock, [] { return !g_loading_ahead && !g_waiting; });
 	if (!g_memory)
 		return;
+	x360_flush_cache(g_memory, g_block_count * BLOCK_BYTES);
 	streamed_host_free(g_memory);
 	g_memory = nullptr;
+	if (g_landing)
+		streamed_host_free(g_landing);
+	g_landing = nullptr;
 	g_block_count = 0;
 	g_urgent.clear();
 	std::fill_n(g_blocks, BLOCKS_MOST, Block{});
@@ -319,7 +346,8 @@ bool open()
 		return false;
 	}
 	fseek(g_file, 0, SEEK_END);
-	g_file_blocks = ((uint32_t)ftell(g_file) + BLOCK_BYTES - 1) / BLOCK_BYTES;
+	g_file_bytes = (uint64_t)ftell(g_file);
+	g_file_blocks = (uint32_t)((g_file_bytes + BLOCK_BYTES - 1) / BLOCK_BYTES);
 	uint32_t head[2 + 2 * X360_STREAMED_WORLDS_MOST] = {};
 	rewind(g_file);
 	if (fread(head, 1, sizeof head, g_file) == sizeof head && head[0] == X360_STREAMED_GEOMETRY_MARK)
@@ -328,7 +356,7 @@ bool open()
 			g_worlds[g_world_count] = { begin / BLOCK_BYTES, std::min((end + BLOCK_BYTES - 1) / BLOCK_BYTES, g_file_blocks) };
 		}
 	clearerr(g_file);
-	first_file("rb", g_first);
+	first_file("rb", g_first, g_first_textures);
 	g_ahead_file = fopen(streamed_host_file(), "rb");
 	setvbuf(g_file, nullptr, _IONBF, 0);
 	if (g_ahead_file) {
@@ -343,14 +371,17 @@ void find_memory()
 	for (uint32_t count = BLOCKS_MOST; !g_memory && count >= BLOCKS_LEAST; count /= 2) {
 		g_memory = (uint8_t *)streamed_host_memory(count * BLOCK_BYTES);
 		g_block_count = g_memory ? count : 0;
+		if (g_memory)
+			g_landing = (uint8_t *)streamed_host_memory(BLOCKS_AT_ONCE * BLOCK_BYTES);
 	}
 }
 
 // Notes a block a draw asked for.
-void asked_for(uint32_t number)
+// A texture's count only while the map opens: those made ahead after that aren't what it starts with.
+void asked_for(uint32_t number, bool texture = false)
 {
-	if (g_shown < FIRST_FRAMES && number < FILE_BLOCKS_MOST)
-		g_first.set(number);
+	if (g_shown < (texture ? OPENING_FRAMES : FIRST_FRAMES) && number < FILE_BLOCKS_MOST)
+		g_first_now.set(number);
 	want_world(number);
 }
 
@@ -362,7 +393,7 @@ void missed(uint32_t number)
 
 bool copy_block(std::unique_lock<std::mutex> &lock, uint32_t number, uint32_t from, uint32_t bytes, uint8_t *to, bool once)
 {
-	asked_for(number);
+	asked_for(number, once);
 	Block *block = find(number);
 	while (!block || block->state != READY) {
 		if (!block && !g_ahead_file) {
@@ -384,7 +415,8 @@ bool copy_block(std::unique_lock<std::mutex> &lock, uint32_t number, uint32_t fr
 		block = find(number);
 	}
 	// What is read only once gives its place before the rest does.
-	block->used = once ? g_frame - OLD_FRAMES / 2 : g_frame;
+	// While the map is loading its textures are read one after the other, each to be made at once.
+	block->used = !once ? g_frame : g_frame - (g_shown ? OLD_FRAMES / 2 : OLD_FRAMES);
 	memcpy(to, bytes_of(*block) + from, bytes);
 	return true;
 }
@@ -499,24 +531,46 @@ void streamed_prepare()
 		return;
 	std::unique_lock<std::mutex> lock(g_mutex);
 	g_shown = 0;
-	if (g_prepared || g_first.none())
+	if (g_prepared)
+		return;
+	g_first_now.reset();
+	g_first_textures_now.clear();
+	if (g_first.none())
 		return;
 	find_memory();
 	if (!g_memory)
 		return;
 	g_prepared = true;
 	g_last_read = g_frame;
-	// Taken from its end. Some room is left for what this visit adds.
+	// The vertices and indices first, which stay for the draws; then the textures, each of which gives its place to others once
+	// it is made. All is in the order of the file.
+	const auto geometry = [](uint32_t number) {
+		return std::any_of(g_worlds, g_worlds + g_world_count, [=](const Blocks &world) { return number >= world.next && number < world.end; });
+	};
 	g_again.clear();
-	for (uint32_t number = 0; number < std::min(g_file_blocks, FILE_BLOCKS_MOST) && g_again.size() < g_block_count * 3 / 4; number++)
-		if (g_first.test(number))
-			g_again.push_back(number);
+	for (const bool turn : { true, false })
+		for (uint32_t number = 0; number < std::min(g_file_blocks, FILE_BLOCKS_MOST); number++)
+			if (g_first.test(number) && geometry(number) == turn)
+				g_again.push_back(number);
 	std::reverse(g_again.begin(), g_again.end());
-	// It has those of many visits by then.
-	if (g_first.count() > BLOCKS_MOST * 3 / 4)
-		g_first.reset();
 	streamed_host_log("[x360] world map: %u KB of its last visit are read ahead", (unsigned)(g_again.size() * (BLOCK_BYTES >> 10)));
 	g_changed.notify_all();
+}
+
+void streamed_texture_first(uint32_t address)
+{
+	const std::unique_lock<std::mutex> lock(g_mutex);
+	if (g_shown >= OPENING_FRAMES || g_first_textures_now.size() >= FIRST_TEXTURES_MOST)
+		return;
+	const auto place = std::lower_bound(g_first_textures_now.begin(), g_first_textures_now.end(), address);
+	if (place == g_first_textures_now.end() || *place != address)
+		g_first_textures_now.insert(place, address);
+}
+
+bool streamed_texture_was_first(uint32_t address)
+{
+	const std::unique_lock<std::mutex> lock(g_mutex);
+	return std::binary_search(g_first_textures.begin(), g_first_textures.end(), address);
 }
 
 bool streamed_quick()
@@ -539,6 +593,11 @@ void streamed_end_frame(bool memory_short, bool map_drawn)
 	g_frame++;
 	if (map_drawn) {
 		if (++g_shown == FIRST_FRAMES) {
+			// Without memory for blocks nothing was noted.
+			if (g_first_now.any())
+				g_first = g_first_now;
+			if (!g_first_textures_now.empty())
+				g_first_textures = g_first_textures_now;
 			g_first_to_write = true;
 			g_changed.notify_all();
 		}

@@ -19,7 +19,8 @@ void map_prepare(void);
 #ifdef __cplusplus
 }
 
-// Between frames, on the render thread: goes on with them, one at most, while the map is drawn and there is memory to spare.
+// Between frames, on the render thread: goes on with them while there is memory to spare. One at most while the map is drawn;
+// while it is loading, when a frame has nothing else to do, those its last visit began with, for a good part of the frame.
 void map_textures_step();
 #endif
 

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "streamed_data_host.h"
+#include "x360_prefetch.h"
 #include "xsdk/log.h"
 
 namespace {
@@ -148,7 +149,10 @@ void end_ahead(std::FILE *file)
 	if (g_ahead.file != file)
 		return;
 	wait_for_it(lock);
-	streamed_host_free(g_ahead.memory);
+	if (g_ahead.memory) {
+		x360_flush_cache(g_ahead.memory, kAheadMost);
+		streamed_host_free(g_ahead.memory);
+	}
 	g_ahead = {};
 }
 

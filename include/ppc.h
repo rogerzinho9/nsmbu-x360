@@ -47,4 +47,25 @@ static inline uint32_t ppc_mfcr(const Cpu *c)
 	return value;
 }
 
+// Upstream's also asks whether calls are traced. tools/lean_calls.py leaves it only where it's needed, and adds
+// PPC_LOOP_CHECK and ppc_dispatch_to.
+#undef PPC_ENTER
+#define PPC_ENTER(address) \
+	do { \
+		if (__builtin_expect(g_core_preempt[c->core], 0)) \
+			ppc_preempt(c); \
+	} while (0)
+#define PPC_LOOP_CHECK(c) \
+	do { \
+		PPC_LOOP(); \
+		if (__builtin_expect(g_core_preempt[(c)->core], 0)) \
+			ppc_preempt(c); \
+	} while (0)
+
+#ifdef __cplusplus
+extern "C"
+#endif
+// ppc_dispatch for c->pc, which is `address` (src/dispatch_recent.cpp).
+void ppc_dispatch_to(Cpu *c, uint32_t address);
+
 #endif

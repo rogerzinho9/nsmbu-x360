@@ -32,6 +32,9 @@ struct RenderSurface {
 	uint64_t copies_frame;
 	// The last frame that asked for it.
 	uint32_t used;
+	// The last frame that ended with its picture only in eDRAM. One drawn for the first time in a while isn't a buffer of
+	// every frame's: what it holds, as the map's last picture for the wipe into a course, may be read in those after.
+	uint32_t left;
 	// How the game's memory holds it: texels from a row to the next, 0 while not known, and Latte's tile mode and swizzle.
 	uint32_t pitch, tile_mode, swizzle;
 	// What the game's CPU put in that memory, by a few words of it, and how many of its writes were looked at.

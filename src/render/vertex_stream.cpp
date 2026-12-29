@@ -248,6 +248,107 @@ bool fits_shorts(const VertexAttribute *attribute)
 		FORMATS[std::min<uint32_t>(attribute->format & 0x3F, 19)].bits[0] <= 10;
 }
 
+uint32_t number_word(float value, bool shorts, float steps)
+{
+	if (shorts)
+		return (uint32_t)(int32_t)(value * steps + (value < 0 ? -0.5f : 0.5f)) & 0xFFFF;
+	uint32_t word;
+	memcpy(&word, &value, sizeof word);
+	return word;
+}
+
+// What every number of this many bits comes to: working each out as it comes took a microsecond a vertex, and models' normals
+// are such numbers.
+const uint32_t *numbers(uint32_t bits, uint32_t format, bool shorts, float steps)
+{
+	constexpr uint32_t BITS_MOST = 10;
+	struct Table {
+		uint32_t key;
+		std::vector<uint32_t> words;
+	};
+	static std::vector<Table> tables;
+	const uint32_t flags = format & (ATTRIB_INTEGER | ATTRIB_SIGNED | ATTRIB_SCALED), key = flags | bits << 1 | shorts;
+	for (const Table &table : tables)
+		if (table.key == key)
+			return table.words.data();
+	Table made = { key, std::vector<uint32_t>(1u << BITS_MOST) };
+	for (uint32_t number = 0; number < 1u << bits; number++)
+		made.words[number] = number_word(component(number, bits, false, format), shorts, steps);
+	tables.push_back(std::move(made));
+	return tables.back().words.data();
+}
+
+// How an attribute's numbers are taken where it needs no more than a table or a copy of each.
+struct QuickAttribute {
+	enum { NOTHING, WORDS, BYTES_EACH, PACKED } kind;
+	uint32_t count;
+	// The last for what a component that isn't there gives: 0 and 1.
+	const uint32_t *tables[2];
+	uint32_t selects[4], ones[2];
+
+	void read(const uint8_t *data, uint32_t output[4]) const
+	{
+		if (!data || kind == NOTHING) {
+			output[0] = output[1] = output[2] = ones[0];
+			output[3] = ones[1];
+			return;
+		}
+		uint32_t values[6] = { ones[0], ones[0], ones[0], ones[1], ones[0], ones[1] };
+		if (kind == WORDS) {
+			for (uint32_t i = 0; i < count; i++)
+				values[i] = big_endian(data + i * 4);
+		} else if (kind == BYTES_EACH) {
+			for (uint32_t i = 0; i < count; i++)
+				values[i] = tables[0][data[i]];
+		} else {
+			const uint32_t word = big_endian(data);
+			values[0] = tables[0][word & 0x3FF];
+			values[1] = tables[0][word >> 10 & 0x3FF];
+			values[2] = tables[0][word >> 20 & 0x3FF];
+			values[3] = tables[1][word >> 30];
+		}
+		for (uint32_t i = 0; i < 4; i++)
+			output[i] = values[selects[i]];
+	}
+
+	static uint32_t big_endian(const uint8_t *data)
+	{
+		uint32_t word;
+		memcpy(&word, data, sizeof word);
+		return std::endian::native == std::endian::big ? word : __builtin_bswap32(word);
+	}
+};
+
+bool quick_attribute(const VertexAttribute *attribute, bool shorts, QuickAttribute &quick)
+{
+	const float steps = shorts && (attribute->format & ATTRIB_SIGNED) ? 32767.0f : 65535.0f;
+	quick.ones[0] = 0;
+	quick.ones[1] = number_word(1, shorts, steps);
+	quick.kind = QuickAttribute::NOTHING;
+	if (!attribute)
+		return true;
+	const Format &format = FORMATS[std::min<uint32_t>(attribute->format & 0x3F, 19)];
+	quick.count = 0;
+	bool alike = true;
+	for (; quick.count < 4 && format.bits[quick.count]; quick.count++)
+		alike &= format.bits[quick.count] == format.bits[0];
+	for (uint32_t i = 0; i < 4; i++)
+		quick.selects[i] = attribute->selects[i] < 6 ? attribute->selects[i] : 4;
+	if (format.floats && format.bits[0] == 32 && alike && attribute->endian != ENDIAN_NONE) {
+		quick.kind = QuickAttribute::WORDS;
+	} else if (!format.floats && format.bits[0] == 8) {
+		quick.kind = QuickAttribute::BYTES_EACH;
+		quick.tables[0] = numbers(8, attribute->format, shorts, steps);
+	} else if (!format.floats && format.bits[0] == 10 && format.bits[1] == 10) {
+		quick.kind = QuickAttribute::PACKED;
+		quick.tables[0] = numbers(10, attribute->format, shorts, steps);
+		quick.tables[1] = numbers(2, attribute->format, shorts, steps);
+	} else {
+		return false;
+	}
+	return true;
+}
+
 // Vectors of floats or 16-bit numbers for these attributes, count of each: the vertices from first on, or each instance's.
 bool convert(const uint32_t *registers, const std::vector<Converted> &items, uint32_t first, uint32_t count,
 	bool every_vertex, VertexStreams &streams, uint32_t stream)
@@ -266,7 +367,25 @@ bool convert(const uint32_t *registers, const std::vector<Converted> &items, uin
 		const uint32_t stride = buffer ? buffer[2] >> 11 & 0xFFFF : 0, bytes = buffer ? buffer[1] + 1 : 0;
 		const bool shorts = fits_shorts(attribute), signs = shorts && (attribute->format & ATTRIB_SIGNED);
 		const float steps = signs ? 32767.0f : 65535.0f;
+		QuickAttribute quick;
+		const bool quickly = quick_attribute(attribute, shorts, quick);
 		for (uint32_t vertex = 0; vertex < count; vertex++) {
+			if (quickly) {
+				const uint32_t element = every_vertex || !attribute ? first + vertex : attribute->divisor == 1 ? vertex : vertex / attribute->divisor;
+				const uint64_t at = attribute ? (uint64_t)element * stride + attribute->offset : 0;
+				const bool there = buffer && buffer[0] && at + 1 <= bytes;
+				uint32_t words[4];
+				quick.read(there ? (const uint8_t *)mem::ptr(g_read_from[attribute->buffer] + (uint32_t)at) : nullptr, words);
+				volatile uint32_t *const output = memory.words + (vertex * size + place) / 4;
+				if (shorts) {
+					output[0] = words[0] << 16 | words[1];
+					output[1] = words[2] << 16 | words[3];
+				} else {
+					for (uint32_t k = 0; k < 4; k++)
+						output[k] = words[k];
+				}
+				continue;
+			}
 			float value[4] = { 0, 0, 0, 1 };
 			const uint32_t element = every_vertex || !attribute ? first + vertex : vertex / attribute->divisor;
 			const uint64_t at = attribute ? (uint64_t)element * stride + attribute->offset : 0;
@@ -437,8 +556,9 @@ enum : uint32_t {
 	// What draws read of each part is counted over this many frames. Once the parts take this much, those little is read
 	// of are given up, and that little is copied again next to other vertices: a few that stay would hold on to all of a
 	// part, and a world map's second visit had 30 MB of such parts and no room for the 8 MB it draws.
-	READ_FRAMES = 8,
-	SPARSE_FROM_BYTES = 12 << 20,
+	// Counted over fewer frames, what a step of the map's view still needed was given up and copied again: 5 to 8 ms a frame.
+	READ_FRAMES = 30,
+	SPARSE_FROM_BYTES = 14 << 20,
 	MOVED_MOST_BYTES = 256 << 10,
 	// Only the GPU still reads a part that was given up.
 	GIVEN_UP_FRAMES = GPU_UPLOAD_FRAMES + 1,
@@ -574,9 +694,16 @@ uint64_t hash_sources(const std::vector<Source> &sources, bool all)
 }
 
 // Takes what is in a part out of the table.
-void empty_part(uint32_t index)
+// `moves` for what draws still read: it is known to stay the same, so the next draw of it keeps it in another part.
+void empty_part(uint32_t index, bool moves = false)
 {
-	std::erase_if(g_kept, [&](const auto &item) { return item.second.parts >> index & 1; });
+	if (moves) {
+		for (auto &[key, kept] : g_kept)
+			if (kept.parts >> index & 1)
+				kept.parts = 0;
+	} else {
+		std::erase_if(g_kept, [&](const auto &item) { return item.second.parts >> index & 1; });
+	}
 	g_erased++;
 	g_parts[index].generation++;
 	g_parts[index].read = 0;
@@ -614,7 +741,7 @@ void give_up_sparse(uint64_t frame)
 		if (!least || (moved && moved + least->read > MOVED_MOST_BYTES))
 			break;
 		moved += least->read;
-		empty_part((uint32_t)(least - g_parts));
+		empty_part((uint32_t)(least - g_parts), true);
 		least->given_up = true;
 		g_vertex_totals.given_up++;
 	}

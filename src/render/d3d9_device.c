@@ -95,19 +95,26 @@ static uint32_t state_group(uint32_t state)
 	}
 }
 
-void d3d9_set_render_state(D3D9Device *device, uint32_t state, uint32_t value)
+static void set_state(D3D9Device *device, uint32_t state, uint32_t value)
 {
-	assert(state < D3D9_RS_COUNT);
 	if (device->states.values[state] == value)
 		return;
 	device->states.values[state] = value;
 	device->dirty |= state_group(state);
 }
 
+void d3d9_set_render_state(D3D9Device *device, uint32_t state, uint32_t value)
+{
+	assert(state < D3D9_RS_COUNT);
+	device->states_given++;
+	set_state(device, state, value);
+}
+
 void d3d9_set_render_states(D3D9Device *device, const D3D9RenderStates *states)
 {
+	device->states_given++;
 	for (uint32_t state = 0; state < D3D9_RS_COUNT; state++)
-		d3d9_set_render_state(device, state, states->values[state]);
+		set_state(device, state, states->values[state]);
 }
 
 void d3d9_set_shaders(

@@ -1,7 +1,14 @@
 #include "latte_draw.h"
 #include "debug_panel.h"
 
+#include <altivec.h>
+// Its macros, which are C++'s and this file's names.
+#undef vector
+#undef pixel
+#undef bool
+
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -234,8 +241,8 @@ bool find_indices(const uint32_t *registers, uint32_t primitive, uint32_t count,
 			indices.address = kept.indices.address;
 			return true;
 		}
+		// Its part was given up, or it changed, which the comparison of all of it below tells.
 		kept.made = false;
-		kept.same = 0;
 	}
 	const bool waits = fixed && kept.retry > frame;
 	if (waits && !streamed_quick())
@@ -301,14 +308,24 @@ void prefetch_constants(const uint32_t *registers, const ShaderProgram &program)
 	}
 }
 
-void read_constants(const uint32_t *registers, const ShaderProgram &program, float (*values)[4])
+// Copied from the game, at most with the bytes turned round and integers made floats.
+bool is_copied(const LatteConstantRange &range)
 {
-	memset(values, 0, program.constants_end * sizeof values[0]);
+	return range.count && (range.kind == LATTE_CONSTANT_BLOCK || range.kind == LATTE_CONSTANT_REGISTER);
+}
+
+// copied: also what set_constants copies by itself.
+void read_constants(const uint32_t *registers, const ShaderProgram &program, float (*values)[4], bool copied = true)
+{
+	if (copied)
+		memset(values, 0, program.constants_end * sizeof values[0]);
 	const bool pixel = program.pixel;
 	const uint32_t blocks = pixel ? UNIFORM_BLOCKS_PS : UNIFORM_BLOCKS_VS;
 	const uint32_t textures = pixel ? TEXTURE_WORDS_PS : TEXTURE_WORDS_VS;
 	const bool integers = program.facts.integers;
 	for (const LatteConstantRange &range : program.facts.constants) {
+		if (!copied && is_copied(range))
+			continue;
 		float(*const output)[4] = &values[program.constants + range.slot];
 		switch (range.kind) {
 		case LATTE_CONSTANT_BLOCK: {
@@ -384,19 +401,226 @@ void read_constants(const uint32_t *registers, const ShaderProgram &program, flo
 		}
 }
 
-void set_constants(const uint32_t *registers, const ShaderProgram &program)
+using Quad = __vector unsigned char;
+
+// In the shader's order, without a gap. What two ranges give, or one past the end, is left to read_constants.
+void make_constant_steps(ShaderProgram &program)
 {
-	static float values[CONSTANTS][4];
+	using Step = ShaderProgram::ConstantStep;
+	std::vector<Step> copied;
+	const std::vector<LatteConstantRange> &ranges = program.facts.constants;
+	for (uint32_t i = 0; i < ranges.size(); i++)
+		if (is_copied(ranges[i]))
+			copied.push_back({ (uint16_t)(program.constants + ranges[i].slot), ranges[i].count, (uint16_t)i });
+	std::sort(copied.begin(), copied.end(), [](const Step &a, const Step &b) { return a.first < b.first; });
+	// What is worked out must not fall into them.
+	const auto apart = [&](const Step &step) {
+		const auto in = [&](uint32_t place, uint32_t count) { return place < step.first + step.count && place + count > step.first; };
+		for (const LatteConstantRange &range : ranges)
+			if (!is_copied(range) && in(program.constants + range.slot, range.count))
+				return false;
+		for (const ShaderProgram::Literal &literal : program.literals)
+			if (in(literal.place, 1))
+				return false;
+		for (const uint8_t place : program.comparisons)
+			if (place != NO_SLOT && in(place, 1))
+				return false;
+		return true;
+	};
+	std::vector<Step> steps;
+	uint32_t at = 0;
+	for (const Step &step : copied) {
+		if (step.first < at || step.first + step.count > program.constants_end || !apart(step)) {
+			steps.clear();
+			at = 0;
+			break;
+		}
+		if (step.first > at)
+			steps.push_back({ (uint16_t)at, (uint16_t)(step.first - at), ShaderProgram::NO_RANGE });
+		steps.push_back(step);
+		at = step.first + step.count;
+	}
+	if (at < program.constants_end)
+		steps.push_back({ (uint16_t)at, (uint16_t)(program.constants_end - at), ShaderProgram::NO_RANGE });
+	program.constant_steps = std::move(steps);
+}
+
+// constant_value of 4 at a time, with integers: one by one, each value went through memory from register to register, which
+// stops the console's CPU, and most of the map's constants are of shaders that work on integers.
+Quad constant_values(Quad bits)
+{
+	using Words = __vector unsigned int;
+	const Words exponent = { 0x7F800000, 0x7F800000, 0x7F800000, 0x7F800000 };
+	const Words words = (Words)bits, zero = vec_splat_u32(0);
+	const Words high = vec_and(words, exponent);
+	const Words extreme = vec_or((Words)vec_cmpeq(high, zero), (Words)vec_cmpeq(high, exponent));
+	const Words whole = (Words)vec_cmpeq(vec_andc(vec_andc(words, exponent), vec_sl(vec_splat_u32(-1), vec_splat_u32(-1))), zero);
+	return (Quad)vec_sel(words, (Words)vec_ctf((__vector signed int)words, 0), vec_andc(extreme, whole));
+}
+
+// From memory 4-byte aligned: a constant from the two quadwords it spans. swapped: each word's bytes turned round.
+Quad *copy_quads(Quad *to, const void *from, uint32_t count, bool swapped, bool integers = false)
+{
+	const uint8_t *const bytes = (const uint8_t *)from;
+	Quad order = vec_lvsl(0, bytes);
+	if (swapped)
+		order = vec_xor(order, vec_splat_u8(3));
+	if (integers) {
+		for (uint32_t i = 0; i < count; i++)
+			*to++ = constant_values(vec_perm(vec_ld(i * 16, bytes), vec_ld(i * 16 + 15, bytes), order));
+		return to;
+	}
+	for (uint32_t i = 0; i < count; i++)
+		*to++ = vec_perm(vec_ld(i * 16, bytes), vec_ld(i * 16 + 15, bytes), order);
+	return to;
+}
+
+enum : uint32_t {
+	// The GPU takes constants in groups of 4.
+	GROUP = 4,
+	GROUPS = CONSTANTS / GROUP,
+};
+static_assert(GROUPS <= 64);
+
+// Where in the game's memory each group that the GPU has was copied from, by stage; 0 for from elsewhere. Draws one after
+// another mostly share the camera's, the lights' and the model's blocks, and the game can't change a block that the GPU may
+// still read without saying so.
+struct Held {
+	uint32_t from[GROUPS];
+};
+Held g_held[2];
+uint64_t g_held_frame;
+
+const uint32_t *block_words(const uint32_t *registers, const ShaderProgram &program, const LatteConstantRange &range)
+{
+	return &registers[(program.pixel ? UNIFORM_BLOCKS_PS : UNIFORM_BLOCKS_VS) + range.bank * WORDS_PER_RESOURCE];
+}
+
+// The constants first to last - 1, of the steps from `step` on.
+Quad *copy_constants(Quad *to, const uint32_t *registers, const ShaderProgram &program, const float (*worked_out)[4],
+	const ShaderProgram::ConstantStep *step, uint32_t first, uint32_t last)
+{
+	const Quad zero = vec_splat_u8(0);
+	const ShaderProgram::ConstantStep *const end = program.constant_steps.data() + program.constant_steps.size();
+	for (; first < last && step != end; step++) {
+		const uint32_t skipped = first - step->first;
+		if (first >= (uint32_t)step->first + step->count)
+			continue;
+		const uint32_t count = std::min<uint32_t>(step->count - skipped, last - first);
+		first += count;
+		if (step->range == ShaderProgram::NO_RANGE) {
+			to = copy_quads(to, worked_out[step->first + skipped], count, false);
+			continue;
+		}
+		const LatteConstantRange &range = program.facts.constants[step->range];
+		const uint32_t index = range.index + skipped;
+		if (range.kind == LATTE_CONSTANT_REGISTER) {
+			to = copy_quads(to, &registers[(program.pixel ? ALU_CONSTANTS_PS : ALU_CONSTANTS_VS) + index * 4], count, false,
+				program.facts.integers);
+			continue;
+		}
+		const uint32_t *const words = block_words(registers, program, range);
+		const uint32_t vectors = words[0] ? (words[1] + 1) / 16 : 0;
+		const uint32_t there = index < vectors ? std::min<uint32_t>(count, vectors - index) : 0;
+		// Uniform blocks are little-endian: the game swaps them for the Wii U's GPU.
+		if (there)
+			to = copy_quads(to, mem::ptr(words[0] + index * 16), there, true, program.facts.integers);
+		for (uint32_t i = there; i < count; i++)
+			*to++ = zero;
+	}
+	for (; first < last; first++)
+		*to++ = zero;
+	return to;
+}
+
+// Which groups the GPU doesn't have yet, a bit for each, taking them as given.
+uint64_t groups_wanted(const uint32_t *registers, const ShaderProgram &program)
+{
+	uint32_t *const held = g_held[program.pixel].from;
+	const uint32_t groups = (program.constants_end + GROUP - 1) / GROUP;
+	uint64_t wanted = 0;
+	uint32_t group = 0;
+	for (const ShaderProgram::ConstantStep &step : program.constant_steps) {
+		const uint32_t end = step.first + step.count;
+		uint32_t from = 0, there = 0;
+		if (step.range != ShaderProgram::NO_RANGE) {
+			const LatteConstantRange &range = program.facts.constants[step.range];
+			if (range.kind == LATTE_CONSTANT_BLOCK) {
+				const uint32_t *const words = block_words(registers, program, range);
+				const uint32_t vectors = words[0] ? (words[1] + 1) / 16 : 0;
+				there = range.index < vectors ? std::min<uint32_t>(step.count, vectors - range.index) : 0;
+				// The same block is other values to a shader that works on integers.
+				from = (words[0] + range.index * 16) | program.facts.integers;
+			}
+		}
+		// Those that are whole in the block; one of two steps comes from elsewhere.
+		for (; group * GROUP < end; group++) {
+			const uint32_t first = group * GROUP;
+			const bool whole = first >= step.first && first + GROUP <= step.first + there;
+			const uint32_t source = whole ? from + (first - step.first) * 16 : 0;
+			wanted |= (uint64_t)(!source || held[group] != source) << group;
+			held[group] = source;
+		}
+	}
+	for (; group < groups; group++) {
+		wanted |= 1ull << group;
+		held[group] = 0;
+	}
+	return wanted;
+}
+
+// Into the GPU's commands in one go: through an array of our own and xsdk's, each constant was written and read back
+// twice, and what is read back soon after it's written stops the console's CPU.
+void put_constants(const uint32_t *registers, const ShaderProgram &program, const float (*worked_out)[4])
+{
+	enum : uint32_t { FIRST_VERTEX = 0x4000, FIRST_PIXEL = 0x4400, NOTHING = 0x80000000 };
+	for (uint64_t wanted = groups_wanted(registers, program); wanted;) {
+		const uint32_t group = (uint32_t)std::countr_zero(wanted), groups = (uint32_t)std::countr_one(wanted >> group);
+		wanted = group + groups < 64 ? wanted & ~0ull << (group + groups) : 0;
+		const uint32_t first = group * GROUP, count = groups * GROUP;
+		volatile uint32_t *packet = xsdk_gpu_reserve(count * 4 + 4);
+		// The header goes just before a multiple of 16 bytes, what is left over after the constants.
+		const uint32_t before = (3 - ((uint32_t)(uintptr_t)packet >> 2)) & 3;
+		for (uint32_t i = 0; i < before; i++)
+			*packet++ = NOTHING;
+		*packet++ = (count * 4 - 1) << 16 | ((program.pixel ? FIRST_PIXEL : FIRST_VERTEX) + first * 4);
+		packet = (volatile uint32_t *)copy_constants((Quad *)packet, registers, program, worked_out, program.constant_steps.data(),
+			first, first + count);
+		for (uint32_t i = before; i < 3; i++)
+			*packet++ = NOTHING;
+		g_debug_counts.constants += count;
+	}
+}
+
+void set_constants(const uint32_t *registers, ShaderProgram &program)
+{
+	static float values[CONSTANTS][4] __attribute__((aligned(16)));
 	if (!program.constants_end)
 		return;
 	const bool pixel = program.pixel;
-	read_constants(registers, program, values);
+	if (program.constant_steps.empty())
+		make_constant_steps(program);
+	if (g_held_frame != gpu_upload_frame()) {
+		g_held_frame = gpu_upload_frame();
+		latte_constants_lost();
+	}
+	if (!g_trace) {
+		for (const ShaderProgram::ConstantStep &step : program.constant_steps)
+			if (step.range == ShaderProgram::NO_RANGE)
+				memset(values[step.first], 0, step.count * sizeof values[0]);
+		read_constants(registers, program, values, program.constant_steps.size() == 1 && program.constant_steps[0].range == ShaderProgram::NO_RANGE);
+		put_constants(registers, program, values);
+	} else {
+		read_constants(registers, program, values);
+		latte_constants_lost();
+	}
 	if (g_trace)
 		for (uint32_t i = 0; i < program.constants_end; i++)
 			if (values[i][0] || values[i][1] || values[i][2] || values[i][3])
 				LOG("[trace]   %cc%u %g %g %g %g", pixel ? 'p' : 'v', (unsigned)i, values[i][0], values[i][1], values[i][2],
 					values[i][3]);
-	(pixel ? xsdk_gpu_set_pixel_constants : xsdk_gpu_set_vertex_constants)(0, values[0], program.constants_end);
+	if (g_trace)
+		(pixel ? xsdk_gpu_set_pixel_constants : xsdk_gpu_set_vertex_constants)(0, values[0], program.constants_end);
 	for (const uint32_t loop : program.loops) {
 		const uint32_t value = xsdk_gpu_loop_constant(255, 0, 1);
 		xsdk_gpu_set_loop_constants((pixel ? STAGE_LOOPS : 0) + loop % STAGE_LOOPS, &value, 1);
@@ -692,6 +916,35 @@ void trace_draw(const uint32_t *registers, uint32_t primitive, uint32_t count, u
 		registers[TEXTURE_WORDS_PS + 2 + 2 * WORDS_PER_RESOURCE] << 8);
 }
 
+// The draw's states, which most often are the last one's. passes: its depth test lets all through and writes nothing.
+void set_states(D3D9Device *device, const uint32_t *registers, uint32_t mask, bool passes)
+{
+	static uint32_t last[LATTE_STATE_KEY_WORDS + 1], given;
+	uint32_t key[LATTE_STATE_KEY_WORDS + 1];
+	latte_state_key(registers, key);
+	key[LATTE_STATE_KEY_WORDS] = mask | (uint32_t)targets_have_depth() << 30 | (uint32_t)passes << 31;
+	uint32_t differs = given != device->states_given;
+	for (uint32_t i = 0; i < LATTE_STATE_KEY_WORDS + 1; i++) {
+		differs |= key[i] ^ last[i];
+		last[i] = key[i];
+	}
+	if (!differs)
+		return;
+	D3D9RenderStates states;
+	latte_to_d3d9_states(registers, &states);
+	for (uint32_t i = 0; i < XSDK_COLOR_TARGETS; i++)
+		states.values[d3d9_color_write_state(i)] = mask >> i * 4 & 0xF;
+	if (!targets_have_depth())
+		states.values[D3D9_RS_ZENABLE] = states.values[D3D9_RS_ZWRITEENABLE] = states.values[D3D9_RS_STENCILENABLE] = 0;
+	if (passes) {
+		states.values[D3D9_RS_ZENABLE] = 1;
+		states.values[D3D9_RS_ZWRITEENABLE] = 0;
+		states.values[D3D9_RS_ZFUNC] = D3D9_CMP_LESSEQUAL;
+	}
+	d3d9_set_render_states(device, &states);
+	given = device->states_given;
+}
+
 // 16 or 32-bit indices from the first vertex copied; returns their address.
 uint32_t write_indices(const Indices &indices, bool wide, const GpuUpload &memory)
 {
@@ -710,6 +963,19 @@ uint32_t write_indices(const Indices &indices, bool wide, const GpuUpload &memor
 
 }
 
+void latte_constants_lost()
+{
+	memset(g_held, 0, sizeof g_held);
+}
+
+void latte_constants_changed(uint32_t address, uint32_t bytes)
+{
+	for (Held &held : g_held)
+		for (uint32_t &from : held.from)
+			if (from < (uint64_t)address + bytes && address < from + GROUP * 16)
+				from = 0;
+}
+
 void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitive, uint32_t count, uint32_t index_type,
 	uint32_t index_address, uint32_t base_vertex, uint32_t instances)
 {
@@ -722,9 +988,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	struct Rest {
 		~Rest() { debug_stage(STAGE_DRAW); }
 	} rest;
-	D3D9RenderStates states;
-	const uint32_t needs = latte_to_d3d9_states(registers, &states);
-	if (needs & LATTE_CULLS_ALL)
+	if (latte_culls_all(registers))
 		return;
 
 	static std::vector<VertexAttribute> attributes;
@@ -732,6 +996,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 		g_totals.no_shader++;
 		return;
 	}
+	debug_stage(STAGE_ATTRIBUTES);
 	uint32_t semantics[8] = {};
 	for (const VertexAttribute &attribute : attributes)
 		semantics[attribute.semantic / 32] |= 1u << attribute.semantic % 32;
@@ -743,6 +1008,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 		return;
 	}
 
+	debug_stage(STAGE_SHADERS);
 	if (screen_pass(registers, pixel->code_hash))
 		return;
 
@@ -760,7 +1026,7 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	prefetch_constants(registers, *vertex);
 	prefetch_constants(registers, *pixel);
 
-	debug_stage(STAGE_SHADERS);
+	debug_stage(STAGE_LIGHTS);
 	static Indices indices;
 	if (!find_indices(registers, primitive, count, index_type, index_address, indices)) {
 		g_totals.odd_primitive += !streamed_took_later();
@@ -803,21 +1069,14 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	}
 
 	debug_stage(STAGE_TARGETS);
-	for (uint32_t i = 0; i < XSDK_COLOR_TARGETS; i++)
-		states.values[d3d9_color_write_state(i)] = mask >> i * 4 & 0xF;
-	if (!targets_have_depth())
-		states.values[D3D9_RS_ZENABLE] = states.values[D3D9_RS_ZWRITEENABLE] = states.values[D3D9_RS_STENCILENABLE] = 0;
 	LatteViewport viewport;
 	latte_viewport(registers, &viewport);
 	// X360 Mobile goes on to another pass where depth starts or stops being tested, and that one may take the picture before
 	// the last draws are in it: buttons and texts went missing for a frame. So what isn't tested gets a test that it passes.
-	if (!guest_memory_is_on_demand() && targets_have_depth() && !(registers[DB_DEPTH_CONTROL] & 3)) {
-		states.values[D3D9_RS_ZENABLE] = 1;
-		states.values[D3D9_RS_ZWRITEENABLE] = 0;
-		states.values[D3D9_RS_ZFUNC] = D3D9_CMP_LESSEQUAL;
+	const bool passes = !guest_memory_is_on_demand() && targets_have_depth() && !(registers[DB_DEPTH_CONTROL] & 3);
+	if (passes)
 		viewport.min_depth = viewport.max_depth = 0;
-	}
-	d3d9_set_render_states(device, &states);
+	set_states(device, registers, mask, passes);
 	const uint32_t wide_as = targets_width(), high_as = targets_height();
 	const uint32_t drawn_width = targets_drawn_width(), drawn_height = targets_drawn_height();
 	const float across = (float)drawn_width / (float)wide_as, down = (float)drawn_height / (float)high_as;
@@ -886,8 +1145,11 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 	}
 	d3d9_set_shaders(device, laid, &pixel->shader, nullptr);
 	d3d9_apply(device);
+	debug_stage(STAGE_STATES);
 	set_constants(registers, *vertex);
 	set_constants(registers, *pixel);
+	debug_stage(STAGE_CONSTANTS);
+	g_debug_counts.instances += drawn;
 	for (const BoundTexture &bound : textures)
 		xsdk_gpu_set_texture(bound.slot, &bound.texture, &bound.sampler);
 	for (uint32_t stream = 0; stream < streams.count; stream++)

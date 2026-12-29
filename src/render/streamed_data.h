@@ -27,6 +27,10 @@ bool streamed_took_later();
 bool streamed_opening();
 // The map is about to be there anew: what its last visit started with is read now, on any thread.
 void streamed_prepare();
+// The map's first frames drew this texture of the file's; and whether those of its last visit did, for them to be made while
+// the map is still loading.
+void streamed_texture_first(uint32_t address);
+bool streamed_texture_was_first(uint32_t address);
 // Whether these bytes are here already; if not, the thread that reads ahead gets them before anything else. For what isn't
 // needed yet. False for good if there is no memory for blocks.
 bool streamed_ready(uint32_t address, uint32_t bytes);

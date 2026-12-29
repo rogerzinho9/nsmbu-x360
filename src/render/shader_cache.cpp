@@ -10,6 +10,7 @@
 
 #include "core/runtime.h"
 #include "debug_panel.h"
+#include "gpu_upload.h"
 #include "shader_pack.h"
 #include "xsdk/xsc.h"
 
@@ -59,8 +60,13 @@ std::unordered_multimap<uint64_t, Entry> g_programs;
 struct Hashed {
 	uint32_t bytes;
 	uint64_t hash;
+	// Of a few of its words, and when those and all of it were last compared, in frames.
+	uint64_t sampled, looked, checked;
+	uint32_t doubts;
 };
 std::unordered_map<uint32_t, Hashed> g_hashes;
+// Goes up when the game says that any memory may have changed, which it does some six times a frame.
+uint32_t g_doubts;
 uint32_t g_made, g_failed, g_from_pack, g_compiled, g_known;
 // In timebase ticks, since they were last logged.
 uint64_t g_translating, g_finding, g_compiling, g_loading;
@@ -70,14 +76,20 @@ uint32_t g_made_logged;
 // the header and the key they are looked up by.
 struct Recent {
 	ShaderProgram *program = nullptr;
+	Hashed *code;
 	uint32_t forgotten, start[2], resources, input_count;
 	uint32_t inputs[VS_OUTPUTS + SEMANTICS], attributes[8], pixel_interpolators;
 	// Of the key, what matters to the shader: a dimension if it has the texture, a size if it indexes the block.
 	uint32_t textures, blocks;
 	LatteShaderKey key;
 };
-constexpr uint32_t RECENT = 512;
-Recent g_recent[RECENT];
+// The same microcode comes in turns with one number of bones and another, so each place has room for some.
+constexpr uint32_t RECENT_SETS = 128, RECENT_WAYS = 4;
+struct RecentSet {
+	Recent ways[RECENT_WAYS];
+	uint32_t oldest;
+};
+RecentSet g_recent[RECENT_SETS];
 // Goes up when microcode changes.
 uint32_t g_forgotten;
 
@@ -254,6 +266,51 @@ bool serves(
 	return true;
 }
 
+constexpr uint32_t FRAMES_PER_CHECK = 16;
+
+// Spread, so they aren't all compared in one frame.
+uint64_t checked_at(uint32_t address, uint64_t frame) { return frame - (address >> 8) % (FRAMES_PER_CHECK / 2); }
+
+uint64_t sample_code(const uint32_t *code, uint32_t bytes)
+{
+	constexpr uint32_t PLACES = 4, WORDS = 4;
+	const uint32_t words = bytes / 4;
+	if (words <= PLACES * WORDS)
+		return shader_hash(code, words);
+	uint64_t hash = 0;
+	for (uint32_t i = 0; i < PLACES; i++)
+		hash = shader_hash(code + (words - WORDS) * i / (PLACES - 1), WORDS, hash);
+	return hash;
+}
+
+Hashed hash_code(uint32_t address, uint32_t bytes)
+{
+	const uint32_t *const code = (const uint32_t *)mem::ptr(address);
+	const uint64_t frame = gpu_upload_frame();
+	return { bytes, shader_hash(code, bytes / 4), sample_code(code, bytes), frame, checked_at(address, frame), g_doubts };
+}
+
+// Whether the microcode is what it was. Reading all of it each time the game says that it may have changed took longer than
+// the rest of finding the shaders; a change that the sample misses is seen some frames later.
+bool same_code(uint32_t address, Hashed &hashed)
+{
+	const uint64_t frame = gpu_upload_frame();
+	if (hashed.doubts == g_doubts || hashed.looked == frame)
+		return true;
+	const uint32_t *const code = (const uint32_t *)mem::ptr(address);
+	const bool check = hashed.checked + FRAMES_PER_CHECK <= frame;
+	if (sample_code(code, hashed.bytes) == hashed.sampled && (!check || shader_hash(code, hashed.bytes / 4) == hashed.hash)) {
+		hashed.doubts = g_doubts;
+		hashed.looked = frame;
+		if (check)
+			hashed.checked = checked_at(address, frame);
+		return true;
+	}
+	hashed = hash_code(address, hashed.bytes);
+	g_forgotten++;
+	return false;
+}
+
 ShaderProgram *find_or_make(
 	const std::vector<uint32_t> &header, const uint32_t *start, const LatteShaderKey &key, bool whole = false)
 {
@@ -262,8 +319,12 @@ ShaderProgram *find_or_make(
 		return nullptr;
 	const uint8_t *const code = (const uint8_t *)mem::ptr(address);
 	Hashed &hashed = g_hashes[address];
-	if (hashed.bytes != bytes)
-		hashed = { bytes, shader_hash((const uint32_t *)code, bytes / 4) };
+	if (hashed.bytes != bytes) {
+		// The recent ones found with the other code there look at this too.
+		g_forgotten += hashed.bytes != 0;
+		hashed = hash_code(address, bytes);
+	} else
+		same_code(address, hashed);
 	const uint64_t code_hash = hashed.hash;
 	const uint64_t hash = shader_hash(header.data(), header.size(), code_hash);
 	const auto [first, last] = g_programs.equal_range(hash);
@@ -328,11 +389,16 @@ void fill_key(const uint32_t *registers, LatteShaderKey &key)
 		key.block_sizes[bank] = (uint16_t)block_size(registers, key.pixel, bank);
 }
 
-Recent &recent_for(const uint32_t *start, uint32_t salt)
+RecentSet &recent_for(const uint32_t *start, uint32_t salt)
 {
-	return g_recent[((start[0] ^ salt) * 2654435761u) >> 23];
+	return g_recent[((start[0] ^ salt) * 2654435761u) >> 25];
 }
-static_assert(RECENT == 1u << 9);
+static_assert(RECENT_SETS == 1u << 7);
+
+Recent &oldest(RecentSet &set)
+{
+	return set.ways[set.oldest++ % RECENT_WAYS];
+}
 
 // Whether what the recent one was found with is still there, the inputs and the alpha test aside.
 bool still(const Recent &recent, const uint32_t *registers, const uint32_t *start, uint32_t resources)
@@ -355,12 +421,13 @@ bool still(const Recent &recent, const uint32_t *registers, const uint32_t *star
 	for (const LatteFixedConstant &constant : key.fixed)
 		if (constant.bits != fixed_bits(registers, constant))
 			return false;
-	return true;
+	return same_code(start[0] << 8, *recent.code);
 }
 
 void remember(Recent &recent, ShaderProgram *program, const LatteShaderKey &key, const uint32_t *start, uint32_t resources)
 {
 	recent.program = program;
+	recent.code = &g_hashes[start[0] << 8];
 	recent.forgotten = g_forgotten;
 	recent.start[0] = start[0];
 	recent.start[1] = start[1];
@@ -378,11 +445,12 @@ ShaderProgram *shader_cache_pixel(const uint32_t *registers)
 	const uint32_t inputs = std::min<uint32_t>(registers[SPI_PS_IN_CONTROL_0] & 0x3F, 32);
 	const uint32_t alpha = registers[SX_ALPHA_TEST_CONTROL];
 	const uint8_t alpha_function = (alpha >> 3 & 1) && !(alpha >> 8 & 1) ? alpha & 7 : (uint8_t)LATTE_ALPHA_ALWAYS;
-	Recent &recent = recent_for(start, alpha_function);
-	if (still(recent, registers, start, registers[SQ_PGM_RESOURCES_PS]) && recent.key.pixel &&
-		recent.key.alpha_function == alpha_function && recent.input_count == registers[SPI_PS_IN_CONTROL_0] &&
-		!memcmp(recent.inputs, &registers[SPI_PS_INPUT_CNTL_0], inputs * 4))
-		return recent.program;
+	RecentSet &set = recent_for(start, alpha_function);
+	for (const Recent &recent : set.ways)
+		if (still(recent, registers, start, registers[SQ_PGM_RESOURCES_PS]) && recent.key.pixel &&
+			recent.key.alpha_function == alpha_function && recent.input_count == registers[SPI_PS_IN_CONTROL_0] &&
+			!memcmp(recent.inputs, &registers[SPI_PS_INPUT_CNTL_0], inputs * 4))
+			return recent.program;
 	static std::vector<uint32_t> header(HEADER_WORDS);
 	std::fill(header.begin(), header.end(), 0);
 	header[0] = registers[SQ_PGM_RESOURCES_PS];
@@ -394,6 +462,7 @@ ShaderProgram *shader_cache_pixel(const uint32_t *registers)
 	fill_key(registers, key);
 	ShaderProgram *const program = find_or_make(header, start, key);
 	if (program && program->usable) {
+		Recent &recent = oldest(set);
 		remember(recent, program, key, start, registers[SQ_PGM_RESOURCES_PS]);
 		recent.input_count = registers[SPI_PS_IN_CONTROL_0];
 		memcpy(recent.inputs, &registers[SPI_PS_INPUT_CNTL_0], inputs * 4);
@@ -404,12 +473,13 @@ ShaderProgram *shader_cache_pixel(const uint32_t *registers)
 ShaderProgram *shader_cache_vertex(const uint32_t *registers, const uint32_t attributes[8], uint32_t pixel_interpolators)
 {
 	const uint32_t *const start = &registers[SQ_PGM_START_VS];
-	Recent &recent = recent_for(start, pixel_interpolators * 31);
-	if (still(recent, registers, start, registers[SQ_PGM_RESOURCES_VS]) && !recent.key.pixel &&
-		recent.pixel_interpolators == pixel_interpolators && !memcmp(recent.attributes, attributes, sizeof recent.attributes) &&
-		!memcmp(recent.inputs, &registers[SPI_VS_OUT_ID_0], VS_OUTPUTS * 4) &&
-		!memcmp(recent.inputs + VS_OUTPUTS, &registers[SQ_VTX_SEMANTIC_0], recent.input_count * 4))
-		return recent.program;
+	RecentSet &set = recent_for(start, pixel_interpolators * 31);
+	for (const Recent &recent : set.ways)
+		if (still(recent, registers, start, registers[SQ_PGM_RESOURCES_VS]) && !recent.key.pixel &&
+			recent.pixel_interpolators == pixel_interpolators && !memcmp(recent.attributes, attributes, sizeof recent.attributes) &&
+			!memcmp(recent.inputs, &registers[SPI_VS_OUT_ID_0], VS_OUTPUTS * 4) &&
+			!memcmp(recent.inputs + VS_OUTPUTS, &registers[SQ_VTX_SEMANTIC_0], recent.input_count * 4))
+			return recent.program;
 	static std::vector<uint32_t> header(HEADER_WORDS);
 	std::fill(header.begin(), header.end(), 0);
 	header[0] = registers[SQ_PGM_RESOURCES_VS];
@@ -442,6 +512,7 @@ ShaderProgram *shader_cache_vertex(const uint32_t *registers, const uint32_t att
 		program = find_or_make(header, start, key, whole);
 	// A whole one's constants weren't small numbers; whether they are now is looked at each time.
 	if (program && program->usable && !whole) {
+		Recent &recent = oldest(set);
 		remember(recent, program, key, start, registers[SQ_PGM_RESOURCES_VS]);
 		recent.textures |= textures;
 		recent.blocks |= blocks;
@@ -469,6 +540,10 @@ ShaderCounts shader_cache_counts() { return { g_made, g_compiled, g_failed }; }
 void shader_cache_invalidate(uint32_t address, uint32_t bytes)
 {
 	const uint64_t end = (uint64_t)address + bytes;
+	if (!address && bytes == ~0u) {
+		g_doubts++;
+		return;
+	}
 	if (std::erase_if(g_hashes,
 			[&](const auto &item) { return item.first < end && (uint64_t)item.first + item.second.bytes > address; }))
 		g_forgotten++;

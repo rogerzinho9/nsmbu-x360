@@ -1,4 +1,5 @@
 #include "render_targets.h"
+#include "latte_draw.h"
 #include "debug_panel.h"
 
 #include <algorithm>
@@ -111,6 +112,7 @@ const Resident *resident(const RenderSurface *surface)
 void state_changed()
 {
 	d3d9_invalidate_state(g_device);
+	latte_constants_lost();
 }
 
 // A rectangle over the whole target: value in every corner, or the texture's corners.
@@ -565,6 +567,7 @@ bool targets_begin(RenderSurface *const colors[XSDK_COLOR_TARGETS], RenderSurfac
 		return false;
 	const uint32_t width = first->width, height = first->height;
 	g_debug_counts.passes++;
+	latte_constants_lost();
 	const uint32_t drawn_width = first->drawn_width, drawn_height = first->drawn_height;
 	RenderSurface *used[XSDK_COLOR_TARGETS] = {}, *left_out[XSDK_COLOR_TARGETS] = {}, *depth_left_out = nullptr;
 	if (depth && (depth->width != width || depth->height != height)) {
@@ -743,6 +746,9 @@ bool targets_hand_over(RenderSurface *from, RenderSurface *to)
 	if (!alike(from, to))
 		return false;
 	if (to->copies_frame != g_frame) {
+		// Whether anything reads it is known only of a copy each frame makes.
+		if (to->copies_frame + 1 != g_frame)
+			to->copies_read = ~0u;
 		to->copies_frame = g_frame;
 		to->copies = 0;
 	}
@@ -807,7 +813,9 @@ void targets_present(RenderSurface *shown)
 			continue;
 		if (item.surface->cleared)
 			continue;
-		if (item.surface->carried || item.surface->recipe)
+		const bool every_frame = item.surface->depth || item.surface->left + 1 == g_frame;
+		item.surface->left = (uint32_t)g_frame;
+		if (item.surface->carried || item.surface->recipe || !every_frame)
 			bring_out(item);
 		else
 			item.surface->lost = true;

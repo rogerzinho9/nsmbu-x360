@@ -75,6 +75,42 @@ struct Read {
 	uint32_t address, from, bytes;
 };
 
+// The numbers taken from tables must be those worked out one by one.
+static bool quick_as_slow()
+{
+	uint32_t seed = 7, quick_ones = 0;
+	for (uint32_t round = 0; round < 400000; round++) {
+		const auto next = [&] { return (seed = seed * 1664525 + 1013904223) >> 8; };
+		VertexAttribute attribute = {};
+		attribute.format = next() % 20 | (next() & 1 ? ATTRIB_INTEGER : 0) | (next() & 1 ? ATTRIB_SIGNED : 0) | (next() % 4 ? 0 : ATTRIB_SCALED);
+		attribute.endian = next() % 3;
+		for (uint8_t &select : attribute.selects)
+			select = next() % 8;
+		uint8_t data[16];
+		for (uint8_t &byte : data)
+			byte = (uint8_t)(next() >> 3);
+		// Floats that are numbers.
+		if (FORMATS[attribute.format & 0x3F].floats)
+			for (uint32_t i = 0; i < 16; i += 4)
+				data[i] &= 0x3F;
+		const bool shorts = fits_shorts(&attribute);
+		QuickAttribute quick;
+		if (!quick_attribute(&attribute, shorts, quick))
+			continue;
+		quick_ones++;
+		float value[4];
+		read_floats(data, attribute, value);
+		uint32_t words[4];
+		quick.read(data, words);
+		for (uint32_t i = 0; i < 4; i++)
+			if (words[i] != number_word(value[i], shorts, attribute.format & ATTRIB_SIGNED ? 32767.0f : 65535.0f)) {
+				printf("wrong: format %X, endian %u, component %u: %X\n", attribute.format, attribute.endian, i, words[i]);
+				return false;
+			}
+	}
+	return quick_ones > 1000;
+}
+
 int main()
 {
 	srand(1);
@@ -135,6 +171,7 @@ int main()
 		look(++g_test_frame);
 		g_block_used = 0;
 	}
+	good = good && quick_as_slow();
 	const uint32_t each = copied / (FRAMES / 2);
 	good = good && most <= 24 << 20 && each < 60 && given_up;
 	printf("%s: kept vertices, %u reads by the GPU, %u MB at most, %u of 650 draws copied a frame, %u parts given up\n",

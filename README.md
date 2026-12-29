@@ -111,6 +111,7 @@ resto é o código-fonte dos shaders, que o jogo carrega e não usa.
 | PC | `tools/run_texture_test.sh` | conversão das texturas do Wii U |
 | PC | `tests/host/latte_shader_test.py` | shaders traduzidos dão o mesmo resultado que os originais |
 | PC | `tests/host/post_recomp_test.py PASTA` | funções divididas iguais às originais; PASTA é a saída do `recomp.py` antes do `post_recomp.py` |
+| PC | `tests/host/lean_calls_test.py PASTA` | funções com chamadas baratas iguais às originais; PASTA é a de `code_*.c` |
 | PC | `tests/host/sound_stream_test.cpp ARQUIVO.bfsar` | os sons lidos do disco são iguais aos do arquivo; compile como diz o começo do teste |
 | PC | `tests/host/guest_memory_test.c` | o que é escrito em páginas que só ganham memória ao ser tocadas não se perde |
 | PC | `tests/host/streamed_data_test.cpp ARQUIVO` | o que o cache do mapa devolve é o que está no arquivo; ARQUIVO é criado pelo teste |
@@ -154,6 +155,7 @@ src/platform/                 áudio e controle
 tools/decompile.py            do .wux ao C
 tools/post_recomp.py          ajusta o C gerado; o decompile.py já o chama
 tools/memory_patches.py       reduz as reservas de memória do jogo; o decompile.py já o chama
+tools/lean_calls.py           barateia as chamadas do C gerado; o CMake já o chama
 tools/tail_branches.py        ajusta os saltos do .xex para o Xenia; a compilação já o chama
 tools/make_shader_pack.py     otimiza os shaders
 tools/shrink_assets.py        reduz os arquivos do jogo e separa os dados do mapa

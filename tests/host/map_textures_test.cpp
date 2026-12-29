@@ -49,6 +49,9 @@ bool g_come = true;
 bool streamed_opening() { return false; }
 bool streamed_later(uint32_t, uint32_t) { return !g_come; }
 void streamed_prepare() {}
+static std::set<uint32_t> g_first;
+void streamed_texture_first(uint32_t address) { g_first.insert(address); }
+bool streamed_texture_was_first(uint32_t address) { return g_first.count(address); }
 // Just enough of the registers: this test's words 0 and 1 are the sizes.
 bool latte_texture_info(const uint32_t words[7], LatteTextureInfo &info)
 {
@@ -173,11 +176,29 @@ int main()
 	// The next visit makes those drawn before at once, though there is little memory for others: all, by now.
 	frames(MAP_GONE_FRAMES + 2 * FRAMES_PER_SWEEP, false, false);
 	g_map_were_drawn = { g_order[0], g_order[1] };
+	g_first.clear();
 	g_making_us = 0;
 	g_free_mb = DRAWN_SPARE_MB;
 	const uint32_t visit = g_creates;
 	frames(60, true, false);
 	check("only what was drawn before", g_creates - visit >= 2 && g_creates - visit <= 3);
+	// While the map loads, all it began with the last time is made, and nothing else, though none is drawn yet.
+	frames(MAP_GONE_FRAMES + 2 * FRAMES_PER_SWEEP, false, false);
+	g_free_mb = 60;
+	g_first = { image(3) ^ 0x300, image(4), image(35) };
+	const uint32_t loading = g_creates;
+	map_prepare();
+	frames(20, false, false);
+	check("what it begins with is made while it loads", g_creates == loading + 3);
+	frames(500, false, false);
+	check("and stays till it is drawn", g_creates == loading + 3 && g_textures.size() == 3);
+	draw(3);
+	check("which finds it", g_creates == loading + 3);
+	frames(3, true, false);
+	check("then come the others", g_creates > loading + 3);
+	map_prepare();
+	frames(MAP_LOADING_FRAMES + MAP_GONE_FRAMES + 2 * FRAMES_PER_SWEEP, false, false);
+	check("a map that never comes keeps nothing", g_textures.empty());
 	puts(good ? "PASS" : "FAIL");
 	return !good;
 }

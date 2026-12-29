@@ -29,6 +29,16 @@ typedef struct {
 
 // registers is indexed by Latte register number, in the CPU's byte order. Returns LATTE_NEEDS_* bits.
 uint32_t latte_to_d3d9_states(const uint32_t *registers, D3D9RenderStates *states);
+// All the registers that it looks at.
+enum {
+	LATTE_STATE_KEY_WORDS = 17,
+};
+void latte_state_key(const uint32_t *registers, uint32_t key[LATTE_STATE_KEY_WORDS]);
+// LATTE_CULLS_ALL, from PA_SU_SC_MODE_CNTL alone.
+static inline bool latte_culls_all(const uint32_t *registers)
+{
+	return (registers[0xA205] & 3) == 3;
+}
 void latte_viewport(const uint32_t *registers, LatteViewport *viewport);
 
 // Quads, which Xenos draws here as triangles: writes 6 indices a quad and returns how many. indices may be NULL for

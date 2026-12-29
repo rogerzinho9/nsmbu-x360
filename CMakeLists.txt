@@ -85,6 +85,7 @@ if(NOT ZLIB_SOURCES)
 	message(FATAL_ERROR "no zlib in ${ZLIB_DIR}: run ./build.sh, which fetches it")
 endif()
 add_library(cafe STATIC EXCLUDE_FROM_ALL ${CAFE_SOURCES} ${ZLIB_SOURCES}
+	src/dispatch_recent.cpp
 	src/platform/file_reads.cpp
 	src/platform/content_index.cpp
 	src/platform/pc_parts.cpp
@@ -119,19 +120,25 @@ set_property(SOURCE src/render/x360_backend.cpp APPEND PROPERTY COMPILE_DEFINITI
 target_compile_options(cafe PRIVATE -w "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/x360_no_rldic.h" "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${STAGE}/cemu/cemu_shim.h>")
 
 # The recompiled game: `./build.sh gamecode`.
-file(GLOB GEN_SOURCES CONFIGURE_DEPENDS "${GEN_DIR}/code_*.c")
-if(NOT GEN_SOURCES)
+file(GLOB GEN_WHOLE CONFIGURE_DEPENDS "${GEN_DIR}/code_*.c")
+if(NOT GEN_WHOLE)
 	message(STATUS "no recompiled code in ${GEN_DIR}: building stage 0 only")
 	return()
 endif()
+# The same with cheaper calls. Remade by each configure; what stays the same isn't compiled again.
+set(LEAN_DIR "${CMAKE_CURRENT_BINARY_DIR}/lean")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/lean_calls.py" "${GEN_DIR}" "${LEAN_DIR}"
+	COMMAND_ERROR_IS_FATAL ANY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/lean_calls.py)
+file(GLOB GEN_SOURCES "${LEAN_DIR}/code_*.c")
 list(LENGTH GEN_SOURCES GEN_COUNT)
 math(EXPR GEN_MIDDLE "${GEN_COUNT} / 2")
 list(INSERT GEN_SOURCES ${GEN_MIDDLE} src/tail_island_high.c)
 add_library(gamecode STATIC EXCLUDE_FROM_ALL ${GEN_SOURCES} "${GEN_DIR}/table.c" "${GEN_DIR}/imports.c")
 target_link_libraries(gamecode PUBLIC x360_guest)
 target_include_directories(gamecode PRIVATE "${GEN_DIR}")
-# -Os: the image shares the console's 480 MB with the game's heap.
-target_compile_options(gamecode PRIVATE -Os -w)
+# As lean_calls.py leaves it, -O2 makes it no larger than -Os did before.
+target_compile_options(gamecode PRIVATE -O2 -w "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/x360_no_rldic.h")
 
 # The game on the layer, one title: `./build.sh nsmbu_game`. It takes the libraries' objects and not the archives:
 # xsdk's link rule has no archives in it, and an archive would drop the Cafe OS functions, which nothing refers to by

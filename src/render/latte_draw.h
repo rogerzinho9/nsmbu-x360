@@ -16,6 +16,11 @@ void latte_draw(D3D9Device *device, const uint32_t *registers, uint32_t primitiv
 // What became of the draws since the last call.
 DrawTotals latte_draw_totals();
 
+// Something else set the GPU's constants, or may have.
+void latte_constants_lost();
+// The game wrote guest memory there, where constants may have been copied from.
+void latte_constants_changed(uint32_t address, uint32_t bytes);
+
 // Logs each draw from now on, or stops.
 void latte_draw_trace(bool on);
 

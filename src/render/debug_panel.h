@@ -8,7 +8,7 @@
 
 // What the renderer did since it started; the panel shows the difference between two moments.
 struct DebugCounts {
-	uint32_t draws, kept, passes, vertices;
+	uint32_t draws, kept, passes, vertices, constants, instances;
 };
 extern DebugCounts g_debug_counts;
 // Nanoseconds the render thread spent with nothing to do until the game sent more (tools/stage.py adds to it).
@@ -17,11 +17,17 @@ extern uint64_t g_debug_waited_for_game;
 // Where the renderer's time goes, in timebase ticks. A stage takes what passed since the one before it ended.
 enum DebugStage {
 	STAGE_COMMANDS,
+	// The vertices' attributes, which shaders, and what is told by them.
+	STAGE_ATTRIBUTES,
 	STAGE_SHADERS,
+	STAGE_LIGHTS,
 	STAGE_INDICES,
 	STAGE_TEXTURES,
 	STAGE_TARGETS,
 	STAGE_VERTICES,
+	// The states and shaders, the constants, and the draw itself.
+	STAGE_STATES,
+	STAGE_CONSTANTS,
 	STAGE_DRAW,
 	STAGE_SHOW,
 	STAGE_COUNT

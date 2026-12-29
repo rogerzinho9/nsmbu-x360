@@ -39,6 +39,19 @@ as mesmas instruções do Wii U, e o `post_recomp.py` faz o mesmo no código do 
 **Os objetos `thread_local` são destruídos antes da memória deles.** `src/platform/thread_exit_order.cpp` garante essa
 ordem; sem ele, uma thread que terminava podia derrubar o jogo.
 
+**Chamar uma função do jogo ficou barato.** O `recomp.py` começa cada uma das 81 mil funções perguntando se uma thread mais
+importante quer o núcleo. Isso era um quarto do código, e dava uma pilha a funções de três instruções. O
+`tools/lean_calls.py` faz uma cópia do C gerado, em `build/lean`, que é a compilada: quem não chama ninguém não pergunta, um
+laço que só chama funções assim pergunta a cada volta, e as funções de até 20 instruções são escritas dentro de quem as chama.
+Os argumentos (r1, r3 a r8) e o resultado vão em registradores, e r1 e r14 a r31 só são relidos depois de uma chamada quando não
+se prova que a função os devolve como estavam. O que é gravado na memória e lido logo em seguida para a CPU do console por uns 40
+ciclos. `tests/host/lean_calls_test.py` compara as duas versões, função por função, com entradas sorteadas. O tamanho poupado paga o `-O2`.
+Chamadas por endereço passam por `src/dispatch_recent.cpp`, uma tabela de 8 KB na frente da de 2 MB do runtime.
+
+**Um comando gráfico não pega travas do sistema.** São uns dez mil por quadro. Cada um passava por um `std::call_once`, que nesta
+biblioteca de C++ trava sempre, por uma `thread_local`, que é uma chamada ao kernel, e por um mutex. O `stage.py` põe no lugar
+uma variável e uma trava de poucas instruções (`ShortLock`). Evite `call_once` e `thread_local` onde se passa muitas vezes.
+
 **O jogo reserva menos memória.** `tools/memory_patches.py` muda constantes do código para encolher reservas pensadas para
 o Wii U, como o cache do mapa (180 para 64 MB).
 
@@ -77,6 +90,13 @@ da GPU, que são 95% deles, em `worlds.gpu`. Os endereços de 0x30000000 a 0x400
 desenho cujos dados ainda não chegaram fica para um quadro seguinte, em vez de parar a imagem.
 O que o mapa usa primeiro fica em `worlds.gpu.first`, ao lado do arquivo, para a primeira visita depois de ligar o jogo. Pode
 ser apagado: o jogo o refaz.
+Enquanto o mapa carrega, o renderizador não tem quase nada a fazer. `map_textures_step` usa esse tempo para fazer as texturas
+com que a última visita começou, que antes paravam o primeiro quadro por mais de um segundo.
+O disco escreve num bloco à parte (`g_landing`), copiado depois. A cópia de um bloco pede à memória linhas à frente, já do
+bloco seguinte, e uma pedida enquanto o disco o escrevia podia ficar no cache da CPU com o que havia antes.
+
+**Páginas mudam de dono com o cache limpo.** A CPU escreve na memória da GPU sem passar pelo cache. Antes de uma página da
+MEM2 ser devolvida, `x360_flush_cache` escreve o que o cache ainda tinha dela, para não cair por cima do que vier depois.
 
 **O controle é lido a cada 8 ms, fora do passo do jogo** (`input_x360.cpp`). Um toque mais curto que um quadro lento fica
 guardado até o próximo passo.
@@ -87,6 +107,20 @@ força que aquele port usa. Eles param quando o jogo sai ou fecha com erro.
 
 **A cena é desenhada em 1024x576**, para caber na eDRAM de uma vez, e os blocos comuns a todas as fases em 1024x256. O desfoque do fundo, o FXAA e a
 imagem do GamePad não são feitos.
+
+**O que não mudou custa pouco para conferir.** Quando o jogo avisa que toda a memória pode ter mudado, cada textura em uso é
+comparada por 16 palavras uma vez por quadro, e inteira a cada 8 (`written` em `texture_cache.cpp`). As texturas são
+desembaralhadas por blocos de 8x8 (`copy_tiled`), e os números dos vértices, convertidos por tabelas (`quick_attribute`).
+
+**As constantes vão direto para os comandos da GPU, e só as que ela não tem.** O mapa manda umas 26 mil por quadro. Uma única
+passada em VMX (`copy_quads`) lê do bloco do jogo, troca os bytes e grava no pacote; os shaders que fazem conta com inteiros, 90%
+do total, convertem 4 valores por vez. `g_held` guarda de que endereço veio cada grupo de 4: se é o mesmo do desenho anterior, não
+é mandado, o que corta quase metade. Isso é esquecido a cada quadro, passagem ou espera, e por endereço no `GX2Invalidate`.
+Os estados de desenho também só são refeitos quando os registradores deles mudam (`latte_state_key`).
+
+**Os shaders não são relidos sem motivo.** O jogo avisa umas seis vezes por quadro que toda a memória pode ter mudado. O microcódigo
+usado é conferido então por amostra, no máximo uma vez por quadro, e inteiro a cada 16. A tabela dos últimos usados tem 4 vagas por
+lugar, pois o mesmo microcódigo é usado com vários números de ossos. A linha `[panel] partes` do log mostra o tempo de cada parte.
 
 **Os mapas de luz são refeitos em rodízio.** São cerca de 50 texturas de 48x48, uma passagem cada. As que não mudam são
 aproveitadas; com a câmera girando, cada uma é refeita a cada 4 quadros (`light_can_wait`).
@@ -132,13 +166,18 @@ dos últimos desenhos.
 **Só o controle.** O jogo não pergunta mais se é com Wii Remote ou GamePad: `memory_patches.py` deixa o estado dessa tela
 passar direto com a primeira opção, e o "voltar" da tela seguinte pula por cima dela.
 
+**O que é desenhado uma vez só é guardado.** No fim do quadro, a imagem de um buffer sai da eDRAM só se o quadro seguinte
+costuma lê-la. Mas um buffer que não foi desenhado no quadro anterior não é dos que se refazem sempre: a última imagem do mapa,
+que aparece dentro do círculo ao entrar na fase, é desenhada uma vez. Esse sempre sai para a textura (`targets_present`).
+
 **O que toma a imagem de volta fica de fora.** O fundo desfocado das fases não é feito, pois tiraria a imagem da eDRAM várias
 vezes. Quem desenharia a partir dele também sai (`draws_blur`): no deserto, o ar tremendo pintava o céu de preto. Nas
 fases com lava, a mesma memória guarda depois o relevo dos objetos, e o do quadro anterior passava pelo desfoque: o fundo saía
 todo azul. Por isso, `targets_forget` esvazia essa imagem onde o desfoque seria feito.
 
-**Na fase e no mapa, o jogo não espera a GPU acabar.** `GX2DrawDone` volta logo quando só falta mostrar o quadro, e a espera passa para o
-quadro seguinte. Assim a CPU do jogo e a da GPU trabalham juntas. Nos menus continua como no Wii U.
+**Na fase, o jogo não espera a GPU acabar.** `GX2DrawDone` volta logo quando só falta mostrar o quadro, e a espera passa para o
+quadro seguinte. Assim a CPU do jogo e a da GPU trabalham juntas. Nos menus continua como no Wii U, e no mapa também: lá
+a lógica escreve por cima de vértices que ainda serão lidos, e a sobreposição só rendia 0,6 FPS.
 
 **Ler e descompactar ao mesmo tempo.** Um arquivo Yaz0 grande volta para o jogo depois dos primeiros 64 KB; o resto é lido por
 outra thread enquanto `yaz0.c` descompacta, e ele espera quando alcança a leitura (`file_reads_ready`).

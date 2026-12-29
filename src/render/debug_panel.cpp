@@ -34,6 +34,8 @@ constexpr uint16_t BOTH_STICKS = INPUT_GAMEPAD_LEFT_THUMB | INPUT_GAMEPAD_RIGHT_
 bool g_open;
 uint32_t g_shown = NOTHING;
 char g_first[64], g_rest[768];
+// Only in the log.
+char g_parts[320];
 uint32_t g_color = WHITE;
 
 // Of the window being measured.
@@ -100,13 +102,19 @@ void write_lines(uint64_t spent)
 		"livre %u MB  texturas %.1f MB  vertices %.1f MB\n"
 		"shaders %u  feitos na hora %u  falhas %u",
 		(double)g_shortest / 1e6, (double)g_longest / 1e6, std::max(ms - present - game, 0.0), present, game,
-		std::max(stage(STAGE_COMMANDS) - game, 0.0), stage(STAGE_SHADERS), stage(STAGE_TEXTURES), stage(STAGE_TARGETS),
-		stage(STAGE_INDICES) + stage(STAGE_VERTICES), stage(STAGE_DRAW), ticks(g_debug_gpu_waits, g_gpu_waits_before),
+		std::max(stage(STAGE_COMMANDS) - game, 0.0), stage(STAGE_ATTRIBUTES) + stage(STAGE_SHADERS) + stage(STAGE_LIGHTS),
+		stage(STAGE_TEXTURES), stage(STAGE_TARGETS), stage(STAGE_INDICES) + stage(STAGE_VERTICES),
+		stage(STAGE_STATES) + stage(STAGE_CONSTANTS) + stage(STAGE_DRAW), ticks(g_debug_gpu_waits, g_gpu_waits_before),
 		ticks(g_debug_reads, g_reads_before),
 		each(&DebugCounts::draws), each(&DebugCounts::kept), each(&DebugCounts::passes), each(&DebugCounts::vertices),
 		memory.used_kb / 1024.0, (unsigned)(X360_MEM2_COMMIT_BYTES >> 20), memory.most_kb / 1024.0, (unsigned)memory.free_mb,
 		texture_cache_bytes() / 1048576.0, vertex_stream_kept_bytes() / 1048576.0, (unsigned)shaders.made,
 		(unsigned)shaders.compiled, (unsigned)shaders.failed);
+	snprintf(g_parts, sizeof g_parts,
+		"atributos %.2f  achar shader %.2f  luzes %.2f  indices %.2f  copiar vertices %.2f  estados %.2f  constantes %.2f  "
+		"desenhar %.2f ms; constantes %u  instancias %u",
+		stage(STAGE_ATTRIBUTES), stage(STAGE_SHADERS), stage(STAGE_LIGHTS), stage(STAGE_INDICES), stage(STAGE_VERTICES),
+		stage(STAGE_STATES), stage(STAGE_CONSTANTS), stage(STAGE_DRAW), each(&DebugCounts::constants), each(&DebugCounts::instances));
 }
 
 // What a frame that stopped the picture was at, whether the panel is shown or not. The first many of them only.
@@ -121,7 +129,8 @@ void log_slow(uint64_t spent)
 		const auto ms = [&](DebugStage stage) { return (unsigned)((double)(g_debug_stages[stage] - stages[stage]) / TICKS_PER_MS); };
 		LOG("[x360] slow frame, %u ms: waiting for the game %u, shaders %u, textures %u, buffers %u, vertices %u, drawing %u; "
 			"%u of it reading textures", (unsigned)(spent / 1000000), (unsigned)((g_debug_waited_for_game - waited) / 1000000),
-			ms(STAGE_SHADERS), ms(STAGE_TEXTURES), ms(STAGE_TARGETS), ms(STAGE_INDICES) + ms(STAGE_VERTICES), ms(STAGE_DRAW),
+			ms(STAGE_ATTRIBUTES) + ms(STAGE_SHADERS) + ms(STAGE_LIGHTS), ms(STAGE_TEXTURES), ms(STAGE_TARGETS),
+			ms(STAGE_INDICES) + ms(STAGE_VERTICES), ms(STAGE_STATES) + ms(STAGE_CONSTANTS) + ms(STAGE_DRAW),
 			(unsigned)((double)(g_debug_reads - reads) / TICKS_PER_MS));
 	}
 	std::copy_n(g_debug_stages, STAGE_COUNT, stages);
@@ -174,6 +183,7 @@ void debug_panel_end_frame(uint64_t present_nanoseconds)
 		char line[sizeof g_rest];
 		std::replace_copy(g_rest, g_rest + sizeof g_rest, line, '\n', ';');
 		LOG("[panel] %s; %s", g_first, line);
+		LOG("[panel] partes: %s", g_parts);
 	}
 	g_window_began = time;
 	g_longest = g_present = 0;

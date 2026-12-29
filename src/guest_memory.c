@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "x360_memory_map.h"
+#include "x360_prefetch.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/thread.h"
@@ -82,6 +83,8 @@ static bool change_pages(uint32_t first, uint32_t count, bool commit)
 {
 	void *base = (void *)(X360_LOW_HEAPS_BASE + first * KERNEL_PAGE_BYTES);
 	uint32_t bytes = count * KERNEL_PAGE_BYTES;
+	if (!commit && on_demand)
+		x360_flush_cache(base, bytes);
 	return NT_SUCCESS(commit ? NtAllocateVirtualMemory(&base, &bytes, MEM_COMMIT, PAGE_READWRITE, 0)
 							 : NtFreeVirtualMemory(&base, &bytes, MEM_DECOMMIT, 0));
 }
@@ -403,6 +406,8 @@ static void take_sound_parts(uint32_t address, uint32_t bytes)
 			continue;
 		void *base = (void *)(X360_SOUND_BASE + part * PART_BYTES);
 		uint32_t size = PART_BYTES;
+		if (on_demand)
+			x360_flush_cache(base, size);
 		if (NT_SUCCESS(NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0))) {
 			sound_parts[part] = false;
 			parts_with_memory--;

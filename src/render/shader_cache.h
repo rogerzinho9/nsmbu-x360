@@ -41,6 +41,13 @@ struct ShaderProgram {
 		float value[4];
 	};
 	std::vector<Literal> literals;
+	// The constants in order (latte_draw.cpp makes it at the first draw): what is copied from the game as it is, by its
+	// place in facts.constants, and what is worked out first, NO_RANGE.
+	struct ConstantStep {
+		uint16_t first, count, range;
+	};
+	enum : uint16_t { NO_RANGE = 0xFFFF };
+	std::vector<ConstantStep> constant_steps;
 	// By unit: the texture fetch constant before a vertex shader's are moved, and a shadow sampler's weights.
 	uint8_t slots[LATTE_TEXTURE_UNITS], comparisons[LATTE_TEXTURE_UNITS];
 	// Loop constants for loops the shader leaves by itself.

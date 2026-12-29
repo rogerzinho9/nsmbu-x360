@@ -142,6 +142,17 @@ static void set_depth_bias(const uint32_t *registers, uint32_t *v)
 	v[D3D9_RS_DEPTHBIAS] = scaled_bits(registers[PA_SU_POLY_OFFSET_FRONT_OFFSET], step);
 }
 
+void latte_state_key(const uint32_t *registers, uint32_t key[LATTE_STATE_KEY_WORDS])
+{
+	static const uint16_t places[] = { PA_SU_SC_MODE_CNTL, PA_SU_POLY_OFFSET_FRONT_SCALE, PA_SU_POLY_OFFSET_FRONT_OFFSET,
+		DB_DEPTH_CONTROL, DB_STENCILREFMASK, DB_STENCILREFMASK_BF, CB_COLOR_CONTROL, CB_TARGET_MASK, SX_ALPHA_TEST_CONTROL,
+		CB_BLEND0_CONTROL, CB_BLEND0_CONTROL + 1, CB_BLEND0_CONTROL + 2, CB_BLEND0_CONTROL + 3, CB_BLEND0_CONTROL + 4,
+		CB_BLEND0_CONTROL + 5, CB_BLEND0_CONTROL + 6, CB_BLEND0_CONTROL + 7 };
+	_Static_assert(sizeof places / sizeof *places == LATTE_STATE_KEY_WORDS, "the key's size");
+	for (uint32_t i = 0; i < LATTE_STATE_KEY_WORDS; i++)
+		key[i] = registers[places[i]];
+}
+
 uint32_t latte_to_d3d9_states(const uint32_t *registers, D3D9RenderStates *states)
 {
 	uint32_t needs = 0;

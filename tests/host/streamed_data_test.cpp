@@ -113,11 +113,13 @@ int main(int count, char **arguments)
 	good &= left > 0;
 	// What the map starts with is there for the next time, and only for the same file.
 	std::bitset<FILE_BLOCKS_MOST> first, other;
+	std::vector<uint32_t> textures, wanted = { 3, 5, 900 };
 	{
 		const std::unique_lock<std::mutex> lock(g_mutex);
-		const bool kept = first_file("rb", first) && first.any() && first_file("wb", other) && first_file("rb", first) && first.none();
+		const bool kept = first_file("rb", first, textures) && first.any() && first_file("wb", other, wanted) &&
+			first_file("rb", first, textures) && first.none() && textures == wanted;
 		g_file_blocks++;
-		const bool refused = !first_file("rb", first);
+		const bool refused = !first_file("rb", first, textures);
 		g_file_blocks--;
 		printf("what it starts with: %s, %s\n", kept ? "kept" : "LOST", refused ? "not another file's" : "ANOTHER FILE'S");
 		good &= kept && refused;

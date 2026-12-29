@@ -238,6 +238,7 @@ void with_autorelease_pool(void (*fn)()) { fn(); }
 void set_tv_format(uint32_t, bool) {}
 void invalidate(uint32_t flags, uint32_t address, uint32_t bytes)
 {
+	latte_constants_changed(address, bytes);
 	if (flags & kInvalidateTextures)
 		texture_cache_invalidate(address, bytes);
 	if (flags & kInvalidateShaders)
@@ -271,7 +272,8 @@ render::Backend make_backend()
 	backend.set_tv_format = set_tv_format;
 	backend.invalidate = invalidate;
 	backend.guest_flush = nothing;
-	backend.wait_idle = nothing;
+	// The game may change its blocks after it.
+	backend.wait_idle = latte_constants_lost;
 	backend.ss_reset = nothing;
 	backend.frame_count = frames;
 	backend.request_tv_dump = request_tv_dump;
