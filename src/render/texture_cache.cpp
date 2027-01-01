@@ -328,10 +328,10 @@ uint64_t g_making_frame, g_making_us;
 bool g_took_later;
 bool make_later(const LatteTextureInfo &info)
 {
-	if (!streamed(info.address) || streamed_opening())
+	if (!streamed(info.address))
 		return false;
 	const FilePart part = file_part(info);
-	return streamed_later(part.address, part.bytes) || (g_making_frame == gpu_upload_frame() && g_making_us >= MAKING_MOST_US);
+	return streamed_later(part.address, part.bytes) || (!streamed_opening() && g_making_frame == gpu_upload_frame() && g_making_us >= MAKING_MOST_US);
 }
 
 struct MakingTimer {

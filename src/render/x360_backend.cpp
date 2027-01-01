@@ -24,6 +24,7 @@
 #include "shader_cache.h"
 #include "fault_log.h"
 #include "guest_memory.h"
+#include "host_room.h"
 #include "gpu_upload.h"
 #include "shader_pack.h"
 #include "streamed_data.h"
@@ -91,7 +92,7 @@ void init()
 	guest_memory_on_short(streamed_give_back);
 	// The runtime's and the renderer's own memory too: an exception here loses the frame.
 	std::set_new_handler([] {
-		if (!guest_memory_make_room())
+		if (!guest_memory_make_host_room())
 			throw std::bad_alloc();
 	});
 	const NTSTATUS status = d3d9_device_open(&g_device);
@@ -255,7 +256,8 @@ void swap()
 	if (held_frame())
 		return;
 	const auto begin = std::chrono::steady_clock::now();
-	targets_present(g_shown ? targets_find(g_shown) : nullptr);
+	// The map's first frame has nothing of its file yet: it is not shown, and the next one has all it asked for.
+	targets_present(g_shown ? targets_find(g_shown) : nullptr, !streamed_gather());
 	debug_panel_end_frame((uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
 		std::chrono::steady_clock::now() - begin).count());
 	const bool memory_short = guest_memory_short();

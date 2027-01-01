@@ -810,7 +810,7 @@ bool targets_rename(RenderSurface *from, RenderSurface *to)
 	return true;
 }
 
-void targets_present(RenderSurface *shown)
+void targets_present(RenderSurface *shown, bool to_screen)
 {
 	if (shown)
 		targets_store(shown);
@@ -830,7 +830,7 @@ void targets_present(RenderSurface *shown)
 	}
 	leave();
 	g_residents.clear();
-	if (NT_SUCCESS(d3d9_begin_scene(g_device))) {
+	if (to_screen && NT_SUCCESS(d3d9_begin_scene(g_device))) {
 		g_width = g_drawn_width = g_device->width;
 		g_height = g_drawn_height = g_device->height;
 		static const float black[4] = { 0, 0, 0, 1 };

@@ -18,11 +18,15 @@ enum { STREAMED_INDICES = 16, STREAMED_TEXTURE = 17, STREAMED_SLOTS = 18 };
 // there until the next read into the same slot. What the file doesn't have is zero.
 uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes);
 // Whether what needs these bytes is left for a later frame, as they aren't here: then the thread that reads gets them before
-// anything else, and nothing has to stop the picture for them. In a map's first frames the answer is no, and streamed_read
-// waits: there is no picture yet. It is also no if there is no memory for them.
+// anything else, and nothing has to stop the picture for them. In a map's first frames there is no picture yet: the very first
+// leave what they need to streamed_gather, and after those the answer is no, and streamed_read waits. It is also no if there is
+// no memory for them, until the frame took too long over such reads.
 bool streamed_later(uint32_t address, uint32_t bytes);
 // Whether that said yes since the last call.
 bool streamed_took_later();
+// At the end of a frame: if it was one of the first and left anything, waits for all of that, and the frame, which lacks it, is
+// not to be shown. One by one, each of a view's hundreds of parts was a wait for the disk of its own, 2.7 s in all.
+bool streamed_gather();
 // In the map's first frames, when what is drawn is waited for.
 bool streamed_opening();
 // The map is about to be there anew: what its last visit started with is read now, on any thread.

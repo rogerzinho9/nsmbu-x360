@@ -1,4 +1,5 @@
 #include "guest_memory.h"
+#include "host_room.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -254,6 +255,27 @@ static void ask_room(uint32_t first, uint32_t end)
 	static uint32_t logged;
 	if (logged++ < 40)
 		xsdk_log_write("memory: waited %u ms for room for %u KB: %u KB free", (unsigned)waits * WAIT_MS, (unsigned)wanted_kb, (unsigned)free);
+}
+
+bool guest_memory_make_host_room(void)
+{
+	// Each call is an allocation that failed: those of one that keeps failing follow each other. give_back_now isn't for here, as
+	// this thread may be allocating under the lock that takes.
+	enum { TRIES_MOST = 50, RENDERER_TRIES_MOST = 5, AGAIN_MS = 500 };
+	static volatile uint32_t last, tries;
+	if (guest_memory_make_room())
+		return true;
+	const uint32_t now = now_ms();
+	if (now - last >= AGAIN_MS)
+		tries = 0;
+	last = now;
+	if (++tries > (trimming_thread == this_thread() ? RENDERER_TRIES_MOST : TRIES_MOST)) {
+		tries = 0;
+		return false;
+	}
+	room_asked = 1;
+	xsdk_thread_sleep(WAIT_MS);
+	return true;
 }
 
 static bool give_memory(uint32_t first, uint32_t count)

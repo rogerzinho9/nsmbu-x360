@@ -103,6 +103,25 @@ Encoded &encoded_of(uint64_t contents)
 	return *oldest;
 }
 
+// An array of one picture of texels, as DXT5: a few rows at a time, as all of its texels are 4 MB.
+bool encode(const LatteTextureInfo &info, const uint8_t *guest_base, std::vector<uint8_t> &rows, Encoded &kept, XsdkTexture &texture)
+{
+	constexpr uint32_t ROWS_AT_ONCE = 32, BLOCK_SIDE = 4, BLOCK_BYTES = 16;
+	if (kept.rows.empty()) {
+		std::vector<uint8_t> blocks;
+		blocks.reserve((size_t)info.width / BLOCK_SIDE * (info.height / BLOCK_SIDE) * BLOCK_BYTES);
+		for (uint32_t row = 0; row < info.height; row += ROWS_AT_ONCE) {
+			if (!latte_texture_decode(info, 0, 0, guest_base, rows, row, ROWS_AT_ONCE))
+				return false;
+			const std::vector<uint8_t> part = dxt5_encode(rows.data(), info.width, std::min(ROWS_AT_ONCE, info.height - row));
+			blocks.insert(blocks.end(), part.begin(), part.end());
+		}
+		kept.rows = std::move(blocks);
+	}
+	xsdk_texture_upload_slice_rows(&texture, 0, 0, 0, info.height / BLOCK_SIDE, kept.rows.data(), info.width / BLOCK_SIDE * BLOCK_BYTES);
+	return true;
+}
+
 }
 
 void latte_texture_forget_encoded()
@@ -142,8 +161,11 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 	status = gpu_pool_attach(texture);
 	if (!NT_SUCCESS(status))
 		return status;
-	constexpr uint32_t ROWS_AT_ONCE = 64;
-	std::vector<uint8_t> rows;
+	// A row of the GPU's tiles, of blocks as of texels. Asked for anew by each texture, this was half a megabyte more just when
+	// a scene makes all of its own, and a frame was lost where there was none.
+	constexpr uint32_t ROWS_AT_ONCE = 32, KEPT_BYTES = 2048 * ROWS_AT_ONCE * 4;
+	static std::vector<uint8_t> rows;
+	rows.reserve(KEPT_BYTES);
 	for (uint32_t level = 0; level < levels; level++) {
 		uint32_t width = base_width >> level ? base_width >> level : 1;
 		uint32_t height = base_height >> level ? base_height >> level : 1;
@@ -151,30 +173,28 @@ NTSTATUS latte_texture_create(const LatteTextureInfo &info, const uint8_t *guest
 			width = (width + 3) / 4;
 			height = (height + 3) / 4;
 		}
-		for (uint32_t slice = 0; slice < slices; slice++) {
+		if (encoded) {
+			if (!encode(info, guest_base, rows, encoded_of(contents_of(info, guest_base)), texture)) {
+				gpu_pool_free(texture);
+				return STATUS_NOT_SUPPORTED;
+			}
+			continue;
+		}
+		for (uint32_t slice = 0; slice < slices; slice++)
 			// A part at a time: a whole one is up to 4 MB more, and a new course asks for it when memory is shortest.
-			const uint32_t part = encoded ? height : ROWS_AT_ONCE;
-			for (uint32_t row = 0; row < height; row += part) {
-				Encoded *const kept = encoded ? &encoded_of(contents_of(info, guest_base)) : nullptr;
-				if (kept && !kept->rows.empty()) {
-					xsdk_texture_upload_slice_rows(&texture, level, slice, row, height, kept->rows.data(), width * format.block_bytes);
-					continue;
-				}
-				if (!latte_texture_decode(info, first + level, slice, guest_base, rows, row, encoded ? UINT32_MAX : part)) {
+			for (uint32_t row = 0; row < height; row += ROWS_AT_ONCE) {
+				if (!latte_texture_decode(info, first + level, slice, guest_base, rows, row, ROWS_AT_ONCE)) {
 					gpu_pool_free(texture);
 					return STATUS_NOT_SUPPORTED;
 				}
-				if (encoded)
-					rows = dxt5_encode(rows.data(), info.width, info.height);
 				if (format.halved)
 					halve(rows);
-				if (kept)
-					kept->rows = rows;
-				xsdk_texture_upload_slice_rows(&texture, level, slice, row, std::min(part, height - row), rows.data(),
+				xsdk_texture_upload_slice_rows(&texture, level, slice, row, std::min(ROWS_AT_ONCE, height - row), rows.data(),
 					width * (format.halved ? format.block_bytes / 2 : format.block_bytes));
 			}
-		}
 	}
+	if (rows.capacity() > KEPT_BYTES)
+		std::vector<uint8_t>().swap(rows);
 	set_channels(info, format, texture);
 	xsdk_gpu_invalidate(texture.address, texture.size_bytes);
 	return status;

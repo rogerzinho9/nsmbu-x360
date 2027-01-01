@@ -17,10 +17,12 @@ static size_t bad_fread(void *to, size_t size, size_t count, FILE *file);
 #include "../../src/render/streamed_data.cpp"
 #undef fread
 
-static uint32_t g_spoilt;
+static uint32_t g_spoilt, g_disk_us;
 static size_t bad_fread(void *to, size_t size, size_t count, FILE *file)
 {
 	static uint32_t reads;
+	if (g_disk_us)
+		std::this_thread::sleep_for(std::chrono::microseconds(g_disk_us));
 	const size_t read = fread(to, size, count, file);
 	if (to == g_landing && read >= BLOCK_BYTES && ++reads % 5 == 0) {
 		((uint32_t *)to)[reads * 7919 % (BLOCK_BYTES / 4)] ^= 1u << reads % 32;
@@ -90,6 +92,58 @@ static bool pan(uint32_t bytes_of_file, uint32_t memory)
 	return came == 30 * THINGS && !waits;
 }
 
+// A map's first frames: what the first asks for comes together, and the next has all of it without a wait. Without memory for
+// blocks, a frame past those stops for a few reads only, and all come all the same.
+static bool opening(uint32_t bytes_of_file)
+{
+	constexpr uint32_t THINGS = 300, BYTES = 3000, VIEW_BYTES = 9 << 20;
+	g_most = 16 << 20;
+	g_disk_us = 2000;
+	bool good = true;
+	uint32_t asked = 0, left = 0, most_ms = 0;
+	for (uint32_t view = 0; view < 12; view++) {
+		streamed_give_back();
+		for (uint32_t i = 0; i < GONE_FRAMES + 1; i++)
+			streamed_end_frame(false, false);
+		const uint32_t from = next() % ((bytes_of_file - VIEW_BYTES) / 4) * 4;
+		std::vector<uint32_t> things;
+		for (uint32_t i = 0; i < THINGS; i++)
+			things.push_back(X360_STREAMED_BASE + from + next() % ((VIEW_BYTES - BYTES) / 4) * 4);
+		for (const uint32_t address : things)
+			asked += streamed_later(address, BYTES);
+		const auto began = std::chrono::steady_clock::now();
+		good &= streamed_gather() && streamed_took_later();
+		most_ms = std::max(most_ms, (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count());
+		streamed_end_frame(false, true);
+		for (const uint32_t address : things)
+			left += streamed_later(address, BYTES);
+		good &= !streamed_gather();
+		streamed_took_later();
+		streamed_end_frame(false, true);
+	}
+	printf("a map's first frame: %u asked for, %u still not there in the next, %u ms at most\n", asked, left, most_ms);
+	good &= asked > 12 * THINGS / 2 && !left;
+	g_most = 0;
+	streamed_give_back();
+	for (uint32_t i = 0; i < OPENING_FRAMES; i++)
+		streamed_end_frame(false, true);
+	std::vector<uint32_t> things;
+	for (uint32_t i = 0; i < 200; i++)
+		things.push_back(X360_STREAMED_BASE + next() % ((bytes_of_file - BYTES) / 4) * 4);
+	uint32_t frames = 0, longest = 0;
+	for (; frames < 1000 && !things.empty(); frames++) {
+		uint32_t reads = 0;
+		std::erase_if(things, [&](uint32_t address) { return !streamed_later(address, BYTES) && ++reads && streamed_read(0, address, BYTES) | 1; });
+		longest = std::max(longest, reads);
+		streamed_end_frame(false, true);
+	}
+	printf("without memory: all came in %u frames, %u reads in one at most\n", frames, longest);
+	good &= things.empty() && frames > 2 && longest <= READ_MOST_MS / 2 + 1;
+	g_disk_us = 0;
+	streamed_took_later();
+	return good;
+}
+
 int main(int count, char **arguments)
 {
 	if (count < 2)
@@ -118,6 +172,7 @@ int main(int count, char **arguments)
 	bool good = true;
 	uint32_t left = 0, frames_left = 0;
 	uint32_t near = 0, came = 0, asked = 0;
+	good &= opening(WORDS * 4);
 	good &= pan(WORDS * 4, 16 << 20);
 	good &= pan(WORDS * 4, 2 << 20);
 	streamed_took_later();

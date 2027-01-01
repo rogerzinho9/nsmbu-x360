@@ -36,6 +36,11 @@ constexpr uint32_t OPENING_FRAMES = 20, FIRST_FRAMES = 90;
 // only the first draw left has its own read, and so each comes in its turn. None waits: the view going over other worlds
 // leaves something in every frame, and a frame that waited for all of it stopped the picture for up to 2 s.
 constexpr uint32_t LATER_MOST = 240, ALONE_FRAMES = 60;
+// The first frames of a map that only ask for what they draw, each then waiting for all of it at once; and how long at most.
+constexpr uint32_t GATHER_FRAMES = 3, GATHER_MOST_MS = 3000;
+// Without memory for blocks each read stops the picture: after so long in a frame the rest is left for the next. But after many
+// frames in a row that left some, one has all its time, as what comes last might never have its turn.
+constexpr uint32_t READ_MOST_MS = 30, STARVED_MOST = 120;
 // A read that takes this long is logged, the first many of them.
 constexpr uint32_t SLOW_MS = 300, SLOW_LOGGED_MOST = 40;
 constexpr uint32_t SUM_STEP = 0x9E3779B1, TRIES_MOST = 4, WRONG_LOGGED_MOST = 40;
@@ -95,6 +100,14 @@ bool g_prepared, g_first_to_write;
 uint32_t g_later_frames;
 bool g_later_now, g_took_later;
 std::atomic<uint32_t> g_later;
+// What the frame gathers, and how many did since the map began.
+std::vector<uint32_t> g_gathered;
+uint32_t g_gathers;
+bool g_gathering;
+// This frame's time in reads, once the map is there; whether it left some for that; and the frames in a row that did.
+uint64_t g_read_us;
+bool g_out_of_time;
+uint32_t g_starved;
 // A sum of each block, made on the PC with the file; none without that file. Read once, before anything else reads.
 std::vector<uint32_t> g_sums;
 std::atomic<uint32_t> g_wrong;
@@ -384,6 +397,7 @@ void free_blocks(std::unique_lock<std::mutex> &lock)
 	g_block_count = 0;
 	g_urgent.clear();
 	std::fill_n(g_blocks, BLOCKS_MOST, Block{});
+	g_changed.notify_all();
 }
 
 bool open()
@@ -446,6 +460,47 @@ void asked_for(uint32_t number, bool texture = false)
 	want_world(number);
 }
 
+// Whether the frame has no time for another read that stops it.
+bool out_of_time()
+{
+	if (g_shown < OPENING_FRAMES || g_read_us < READ_MOST_MS * 1000 || g_starved >= STARVED_MOST)
+		return false;
+	g_out_of_time = g_took_later = true;
+	g_later++;
+	return true;
+}
+
+// streamed_later for a map's first frames.
+bool gather(uint32_t first, uint32_t end)
+{
+	if (g_gathers >= GATHER_FRAMES)
+		return false;
+	find_memory();
+	if (!g_memory || end - first > g_block_count / 2)
+		return false;
+	bool later = false;
+	for (uint32_t number = first; number < end; number++) {
+		asked_for(number);
+		Block *const block = find(number);
+		if (block)
+			block->used = g_frame;
+		later |= !block || block->state != READY;
+		// More would take each other's places.
+		if ((!block || block->state != READY) && g_gathered.size() < g_block_count * 3 / 4 &&
+			std::find(g_gathered.begin(), g_gathered.end(), number) == g_gathered.end()) {
+			g_gathered.push_back(number);
+			if (!block)
+				want(number);
+		}
+	}
+	if (later) {
+		g_gathering = g_took_later = true;
+		g_last_read = g_frame;
+		g_changed.notify_all();
+	}
+	return later;
+}
+
 void missed(uint32_t number)
 {
 	g_center = number;
@@ -484,8 +539,24 @@ bool copy_block(std::unique_lock<std::mutex> &lock, uint32_t number, uint32_t fr
 
 }
 
+namespace {
+
+struct ReadTimer {
+	std::chrono::steady_clock::time_point began = std::chrono::steady_clock::now();
+	~ReadTimer()
+	{
+		const uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
+		const std::unique_lock<std::mutex> lock(g_mutex);
+		g_read_us += us;
+	}
+};
+
+}
+
 uint32_t streamed_read(uint32_t slot, uint32_t address, uint32_t bytes)
 {
+	// Before the lock, so that it ends after it.
+	const ReadTimer timer;
 	if (!open() || !bytes || address < X360_STREAMED_BASE)
 		return 0;
 	std::vector<uint64_t> &words = g_slots[slot];
@@ -557,11 +628,11 @@ bool streamed_later(uint32_t address, uint32_t bytes)
 	const uint32_t first = offset / BLOCK_BYTES, end = std::min((offset + bytes - 1) / BLOCK_BYTES + 1, g_file_blocks);
 	std::unique_lock<std::mutex> lock(g_mutex);
 	if (g_shown < OPENING_FRAMES)
-		return false;
+		return gather(first, end);
 	g_last_read = g_frame;
 	find_memory();
 	if (!g_memory || end - first > g_block_count / 2)
-		return false;
+		return out_of_time();
 	bool later = false;
 	for (uint32_t number = first; number < end; number++) {
 		const Block *const block = find(number);
@@ -588,6 +659,28 @@ bool streamed_later(uint32_t address, uint32_t bytes)
 	return later;
 }
 
+bool streamed_gather()
+{
+	std::unique_lock<std::mutex> lock(g_mutex);
+	if (!std::exchange(g_gathering, false))
+		return false;
+	g_gathers++;
+	const auto began = std::chrono::steady_clock::now();
+	// One that is neither here nor asked for any more couldn't be read, or gave its place.
+	const auto there = [] {
+		return !g_memory || g_giving || std::all_of(g_gathered.begin(), g_gathered.end(), [](uint32_t number) {
+			const Block *const block = find(number);
+			return block ? block->state == READY : std::find(g_urgent.begin(), g_urgent.end(), number) == g_urgent.end();
+		});
+	};
+	g_changed.notify_all();
+	const bool all = g_changed.wait_for(lock, std::chrono::milliseconds(GATHER_MOST_MS), there);
+	streamed_host_log("[x360] world map: %u blocks read together in %u ms%s", (unsigned)g_gathered.size(),
+		(unsigned)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count(), all ? "" : ", not all");
+	g_gathered.clear();
+	return true;
+}
+
 bool streamed_took_later() { return std::exchange(g_took_later, false); }
 
 bool streamed_opening()
@@ -601,7 +694,7 @@ void streamed_prepare()
 	if (!open() || !g_ahead_file)
 		return;
 	std::unique_lock<std::mutex> lock(g_mutex);
-	g_shown = 0;
+	g_shown = g_gathers = 0;
 	if (g_prepared)
 		return;
 	g_first_now.reset();
@@ -675,8 +768,10 @@ void streamed_end_frame(bool memory_short, bool map_drawn)
 		g_absent = 0;
 		g_prepared = false;
 	} else if (++g_absent == GONE_FRAMES) {
-		g_shown = 0;
+		g_shown = g_gathers = 0;
 	}
+	g_starved = std::exchange(g_out_of_time, false) ? g_starved + 1 : 0;
+	g_read_us = 0;
 	g_later_frames = g_later_now ? (g_later_frames + 1) % (LATER_MOST + ALONE_FRAMES) : 0;
 	g_later_now = false;
 	const bool gave = std::exchange(g_giving, false);

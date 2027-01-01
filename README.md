@@ -3,10 +3,10 @@
 Camada de Xbox 360 para o [nsmbu-recomp](https://github.com/nsmbu-recomp/nsmbu-recomp): o recompilador e o runtime vêm de lá, e aqui fica só o que é
 do console. O alvo é um 360 com RGH ou JTAG.
 
-**Estado:** num Xbox 360 o jogo roda título, menus, mapa e fases com som: cerca de 60 fps nas fases e 46 no mapa
-(medianas de 2026-12-29). Nessa partida ele fechou por falta de memória ao entrar no castelo do primeiro mundo, e o mapa
-tinha peças que sumiam. As correções das duas coisas só passaram nos testes do PC; ainda não rodaram num console.
-O mapa ainda para por até 2 segundos ao abrir.
+**Estado:** num Xbox 360 o jogo roda título, menus, mapa e fases com som: cerca de 58 fps nas fases e 55 no mapa
+(medianas da última partida no console). Nela o castelo do primeiro mundo abriu todas as vezes, mas o mapa parou por até
+2,7 segundos e um quadro se perdeu por falta de memória. As correções passaram nos testes do PC, e a do mapa também
+no X360 Mobile; nenhuma rodou ainda num console.
 
 | | |
 |---|---|
