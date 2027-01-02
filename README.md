@@ -35,8 +35,7 @@ Num console, esse disco já rodou os menus, o mapa e algumas fases dos dois jogo
 jogos, abriu sem objetos nem texturas faltando; nem todas as áreas secundárias e fases secretas foram vistas. Os Desafios e a
 Corrida Turbo rodam; a Batalha de Moedas pede dois controles e não foi jogada.
 
-Os Vídeos Extras desse disco não tocam: são arquivos H.264, e não há decodificador aqui. A lista abre, e escolher um vídeo
-volta a ela. A pasta `Common/mp4`, de vários gigabytes, não precisa ir para o console.
+A opção Vídeos Extras desse disco foi tirada do menu: são arquivos H.264, e não há decodificador aqui. A pasta `Common/mp4`, de vários gigabytes, não precisa ir para o console.
 
 ## Controles
 

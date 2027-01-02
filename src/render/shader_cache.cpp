@@ -446,11 +446,20 @@ ShaderProgram *shader_cache_pixel(const uint32_t *registers)
 	const uint32_t alpha = registers[SX_ALPHA_TEST_CONTROL];
 	const uint8_t alpha_function = (alpha >> 3 & 1) && !(alpha >> 8 & 1) ? alpha & 7 : (uint8_t)LATTE_ALPHA_ALWAYS;
 	RecentSet &set = recent_for(start, alpha_function);
-	for (const Recent &recent : set.ways)
-		if (still(recent, registers, start, registers[SQ_PGM_RESOURCES_PS]) && recent.key.pixel &&
+	const auto same = [&](const Recent &recent) {
+		return still(recent, registers, start, registers[SQ_PGM_RESOURCES_PS]) && recent.key.pixel &&
 			recent.key.alpha_function == alpha_function && recent.input_count == registers[SPI_PS_IN_CONTROL_0] &&
-			!memcmp(recent.inputs, &registers[SPI_PS_INPUT_CNTL_0], inputs * 4))
+			!memcmp(recent.inputs, &registers[SPI_PS_INPUT_CNTL_0], inputs * 4);
+	};
+	// Half of the world map's draws are flowers and letters one after another, of one shader each.
+	static const Recent *last;
+	if (last && same(*last))
+		return last->program;
+	for (const Recent &recent : set.ways)
+		if (same(recent)) {
+			last = &recent;
 			return recent.program;
+		}
 	static std::vector<uint32_t> header(HEADER_WORDS);
 	std::fill(header.begin(), header.end(), 0);
 	header[0] = registers[SQ_PGM_RESOURCES_PS];
@@ -474,12 +483,20 @@ ShaderProgram *shader_cache_vertex(const uint32_t *registers, const uint32_t att
 {
 	const uint32_t *const start = &registers[SQ_PGM_START_VS];
 	RecentSet &set = recent_for(start, pixel_interpolators * 31);
-	for (const Recent &recent : set.ways)
-		if (still(recent, registers, start, registers[SQ_PGM_RESOURCES_VS]) && !recent.key.pixel &&
+	const auto same = [&](const Recent &recent) {
+		return still(recent, registers, start, registers[SQ_PGM_RESOURCES_VS]) && !recent.key.pixel &&
 			recent.pixel_interpolators == pixel_interpolators && !memcmp(recent.attributes, attributes, sizeof recent.attributes) &&
 			!memcmp(recent.inputs, &registers[SPI_VS_OUT_ID_0], VS_OUTPUTS * 4) &&
-			!memcmp(recent.inputs + VS_OUTPUTS, &registers[SQ_VTX_SEMANTIC_0], recent.input_count * 4))
+			!memcmp(recent.inputs + VS_OUTPUTS, &registers[SQ_VTX_SEMANTIC_0], recent.input_count * 4);
+	};
+	static const Recent *last;
+	if (last && same(*last))
+		return last->program;
+	for (const Recent &recent : set.ways)
+		if (same(recent)) {
+			last = &recent;
 			return recent.program;
+		}
 	static std::vector<uint32_t> header(HEADER_WORDS);
 	std::fill(header.begin(), header.end(), 0);
 	header[0] = registers[SQ_PGM_RESOURCES_VS];

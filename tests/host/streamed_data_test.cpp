@@ -144,6 +144,53 @@ static bool opening(uint32_t bytes_of_file)
 	return good;
 }
 
+// Blocks found when memory was short: once there is more, draws left for later get room, and what was here is still right.
+static bool growing(uint32_t bytes_of_file)
+{
+	constexpr uint32_t THINGS = 250, BYTES = 3000, FRAMES = 600;
+	g_most = BLOCKS_LEAST * BLOCK_BYTES;
+	streamed_give_back();
+	for (uint32_t i = 0; i < OPENING_FRAMES; i++)
+		streamed_end_frame(false, true);
+	std::vector<uint32_t> things;
+	for (uint32_t i = 0; i < THINGS; i++)
+		things.push_back(X360_STREAMED_BASE + next() % ((9 << 20) / 4) * 4);
+	// A busy computer's disk may take many more frames than that.
+	const auto run = [&](uint32_t frames) {
+		uint32_t left = 1;
+		for (uint32_t frame = 0; frame < FRAMES || (left && frame < frames); frame++) {
+			left = 0;
+			for (const uint32_t address : things)
+				left += streamed_later(address, BYTES);
+			streamed_end_frame(false, true);
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+		}
+		return left;
+	};
+	const uint32_t before = run(FRAMES), few = g_block_count;
+	g_most = 16 << 20;
+	const uint32_t after = run(FRAMES * 50);
+	uint32_t wrong = 0;
+	for (const uint32_t address : things) {
+		// A slow disk leaves it for the next frame.
+		bool read = false;
+		for (uint32_t tries = 0; tries < FRAMES && !(read = streamed_read(0, address, BYTES)); tries++)
+			streamed_end_frame(false, true);
+		if (!read) {
+			wrong++;
+			continue;
+		}
+		// What is given back is 32 bits of its address, as the console's are.
+		const uint32_t *const words = (const uint32_t *)g_slots[0].data();
+		const uint32_t first = (address - X360_STREAMED_BASE) / 4;
+		for (uint32_t i = 0; i < BYTES / 4; i++)
+			wrong += first + i > 64 && words[i] != (first + i) * 2654435761u + 1;
+	}
+	printf("more memory: %u draws left a frame with %u blocks, %u with %u, %u words wrong\n", before, few, after, g_block_count, wrong);
+	streamed_took_later();
+	return few == BLOCKS_LEAST && before && g_block_count == BLOCKS_MOST && !after && !wrong;
+}
+
 int main(int count, char **arguments)
 {
 	if (count < 2)
@@ -173,6 +220,7 @@ int main(int count, char **arguments)
 	uint32_t left = 0, frames_left = 0;
 	uint32_t near = 0, came = 0, asked = 0;
 	good &= opening(WORDS * 4);
+	good &= growing(WORDS * 4);
 	good &= pan(WORDS * 4, 16 << 20);
 	good &= pan(WORDS * 4, 2 << 20);
 	streamed_took_later();
@@ -195,6 +243,7 @@ int main(int count, char **arguments)
 		}
 		printf("memory given back %u of 200 times\n", freed);
 		good &= freed == 200;
+		streamed_took_later();
 	}
 	// Another thread is short of memory at any time.
 	std::thread([] {

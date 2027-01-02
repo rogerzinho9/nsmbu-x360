@@ -443,8 +443,11 @@ XsdkTexture texture_cache_get(const uint32_t words[7], uint8_t dimension)
 			info.selects[i] = i;
 	}
 	const auto result = [&](Cached &cached) {
-		if (!cached.made)
+		if (!cached.made) {
+			// One of the map's that will be there soon: the white one would only be seen as a pale piece that blinks.
+			g_took_later |= cached.retry && streamed(info.address);
 			return stand_in(dimension);
+		}
 		XsdkTexture texture = cached.texture;
 		if (blocks)
 			set_channels(selects, texture);

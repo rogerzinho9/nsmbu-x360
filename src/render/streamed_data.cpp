@@ -41,6 +41,9 @@ constexpr uint32_t GATHER_FRAMES = 3, GATHER_MOST_MS = 3000;
 // Without memory for blocks each read stops the picture: after so long in a frame the rest is left for the next. But after many
 // frames in a row that left some, one has all its time, as what comes last might never have its turn.
 constexpr uint32_t READ_MOST_MS = 30, STARVED_MOST = 120;
+// Blocks found when memory was short are few, and take each other's places: how often more are looked for while draws are left
+// for later.
+constexpr uint32_t GROW_FRAMES = 30;
 // A read that takes this long is logged, the first many of them.
 constexpr uint32_t SLOW_MS = 300, SLOW_LOGGED_MOST = 40;
 constexpr uint32_t SUM_STEP = 0x9E3779B1, TRIES_MOST = 4, WRONG_LOGGED_MOST = 40;
@@ -451,6 +454,29 @@ void find_memory()
 	}
 }
 
+// More memory for blocks, if there is now: what is here moves there. Not while any is read or waited for.
+void grow()
+{
+	if (!g_memory || g_block_count >= BLOCKS_MOST || g_loading_ahead || g_waiting || g_giving)
+		return;
+	uint8_t *memory = nullptr;
+	uint32_t count = BLOCKS_MOST;
+	while (count > g_block_count && !(memory = (uint8_t *)streamed_host_memory(count * BLOCK_BYTES)))
+		count /= 2;
+	if (!memory)
+		return;
+	for (uint32_t i = 0; i < g_block_count; i++)
+		if (g_blocks[i].state == READY)
+			memcpy(memory + i * BLOCK_BYTES, g_memory + i * BLOCK_BYTES, BLOCK_BYTES);
+	x360_flush_cache(g_memory, g_block_count * BLOCK_BYTES);
+	streamed_host_free(g_memory);
+	streamed_host_log("[x360] world map: room for %u KB of its file, from %u KB", (unsigned)(count * (BLOCK_BYTES >> 10)),
+		(unsigned)(g_block_count * (BLOCK_BYTES >> 10)));
+	g_memory = memory;
+	g_block_count = count;
+	g_changed.notify_all();
+}
+
 // Notes a block a draw asked for.
 // A texture's count only while the map opens: those made ahead after that aren't what it starts with.
 void asked_for(uint32_t number, bool texture = false)
@@ -770,6 +796,10 @@ void streamed_end_frame(bool memory_short, bool map_drawn)
 	} else if (++g_absent == GONE_FRAMES) {
 		g_shown = g_gathers = 0;
 	}
+	static uint32_t left;
+	left += g_later_now || g_out_of_time;
+	if (g_frame % GROW_FRAMES == 0 && std::exchange(left, 0) && !memory_short)
+		grow();
 	g_starved = std::exchange(g_out_of_time, false) ? g_starved + 1 : 0;
 	g_read_us = 0;
 	g_later_frames = g_later_now ? (g_later_frames + 1) % (LATER_MOST + ALONE_FRAMES) : 0;

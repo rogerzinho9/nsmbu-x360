@@ -157,6 +157,13 @@ NSLU_HOOKS = {
 NSLU_OWN_HOOKS = {
     0x029A9908: "r3 = 1u;",
     0x029A9988: "r3 = 1u;",
+    # And their button in the menu of saves is gone: the sixth of the parts whose names were just gone through there is looked up
+    # as the game does, and its pane's first flag is whether it is seen. The cursor, going down from the coin battle or right from
+    # SpotPass, stops at SpotPass.
+    0x02643910: "{ c->r[1] = r1; c->r[3] = r31 + 0x2EA0u; c->r[4] = r26 + 0x28u; c->lr = 0x02643910u; f_02672410(c); "
+                "uint32_t pane = c->r[3] ? ld32(c->r[3] + 0xCu) : 0u; if (pane) st8(pane + 0x44u, ld8(pane + 0x44u) & 0xFEu); }",
+    0x0264541C: "r12 = 7u;",
+    0x02645474: "r0 = 7u;",
 }
 BUILDS = ("EU_V0", "NSMBU_NSLU_EU")
 HOOK_LABEL = re.compile(r"\bL_([0-9A-F]{8})\b")
